@@ -235,8 +235,10 @@ export class DocumentsV2Adapter {
     );
   }
 
-  async publishDraft(documentId: string): Promise<void> {
-    await this.request('POST', `/api/v2/documents/${encodeURIComponent(documentId)}/draft/publish`);
+  async publishDraft(documentId: string): Promise<{ identifier?: string }> {
+    const response = await this.request('POST', `/api/v2/documents/${encodeURIComponent(documentId)}/draft/publish`);
+    const result: unknown = await response.json().catch(() => null);
+    return { identifier: isRecord(result) ? firstString(result.identifier) : undefined };
   }
 
   async updateDescription(documentId: string, description: string | null): Promise<void> {

@@ -3,6 +3,8 @@ import { basename, dirname, join } from 'node:path';
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
 import { validateRecipe } from '../../src/services/deckBuilder/deckRecipe';
 import type { DeckRecipe } from '../../src/services/deckBuilder/types';
+import { dashboardUpdateMode } from './dashboardMigrationFeatureFlags';
+import type { DashboardUpdateEntry } from './dashboardUpdateStore';
 import { clearReadThroughCache } from './readThroughCache';
 
 const VAULT_VERSION = 1;
@@ -137,6 +139,7 @@ export interface VaultPortfolioOverviewHistoryEntry {
 }
 
 interface VaultPayload {
+  dashboardUpdates?: DashboardUpdateEntry[];
   version: typeof VAULT_VERSION;
   instances: SavedInstance[];
   deckRecipes: VaultDeckRecipeRecord[];
@@ -707,6 +710,7 @@ export function normalizeVaultPayload(raw: unknown): VaultPayload {
   const parsed = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Partial<VaultPayload> : {};
   return {
     version: VAULT_VERSION,
+    ...(Array.isArray(parsed.dashboardUpdates) ? { dashboardUpdates: parsed.dashboardUpdates } : {}),
     instances: Array.isArray(parsed.instances)
       ? parsed.instances.map((instance) => normalizeInstance(instance as SavedInstance))
       : [],
@@ -1107,6 +1111,23 @@ export function getInstance(id: string): SavedInstance | undefined {
   } : undefined;
 }
 
+// Retain update receipts and rollback data under the vault's encryption and
+// rotation boundary. Never expose this field through public instance records.
+export function readDashboardUpdates(): DashboardUpdateEntry[] {
+  return structuredClone(requireUnlocked().payload.dashboardUpdates || []);
+}
+
+export function saveDashboardUpdates(entries: DashboardUpdateEntry[]): void {
+  const vault = requireUnlocked();
+  const previous = vault.payload.dashboardUpdates;
+  vault.payload.dashboardUpdates = structuredClone(entries);
+  try { persist(); }
+  catch (error) {
+    vault.payload.dashboardUpdates = previous;
+    throw error;
+  }
+}
+
 export function getPortfolioOverviewSnapshot(): VaultPortfolioOverviewSnapshot | undefined {
   const snapshot = requireUnlocked().payload.portfolioOverviewSnapshot;
   return snapshot ? structuredClone(snapshot) : undefined;
@@ -1263,6 +1284,7 @@ export function vaultStatus() {
   enforceIdleTimeout();
   return {
     unlocked: isVaultUnlocked(),
+    dashboardUpdatesEnabled: dashboardUpdateMode() !== 'off',
     exists: vaultExists(),
     path: getVaultPath(),
     idleTimeoutMs: getVaultIdleTimeoutMs(),

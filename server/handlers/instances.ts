@@ -1,3 +1,4 @@
+import { hasOpenDashboardUpdate } from '../services/dashboardUpdateStore';
 import { createHash } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns';
 import type { LookupAddress, LookupOptions } from 'node:dns';
@@ -1121,6 +1122,7 @@ export default async function handler(
 
     if (req.method === 'DELETE' && parts.length === 1) {
       clearReadThroughCache(`instance:${id}:`);
+      if (hasOpenDashboardUpdate(id)) return json({ error: 'Verify the open dashboard update before removing this instance.' }, 409);
       deleteInstance(id);
       return json({ ok: true });
     }

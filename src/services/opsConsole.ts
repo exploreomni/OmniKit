@@ -93,6 +93,7 @@ export interface SavedInstancePublic {
 }
 
 export interface VaultStatus {
+  dashboardUpdatesEnabled?: boolean;
   unlocked: boolean;
   exists: boolean;
   path: string;

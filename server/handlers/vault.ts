@@ -1,3 +1,4 @@
+import { hasOpenDashboardUpdate } from '../services/dashboardUpdateStore';
 import { jsonHeaders } from '../security';
 import { redactSensitiveText } from '../services/jobSanitizer';
 import {
@@ -77,7 +78,8 @@ export default async function handler(req: Request): Promise<Response> {
     if (req.method === 'DELETE' && path === 'reset') {
       const storedJobs = listStoredJobs(Number.MAX_SAFE_INTEGER);
       if (
-        storedJobs.some(dashboardSafeCopyJobHasActiveOrUncertainEvidence)
+        (isVaultUnlocked() && hasOpenDashboardUpdate())
+        || storedJobs.some(dashboardSafeCopyJobHasActiveOrUncertainEvidence)
         || storedJobs.some(migrationJobHasUnresolvedDestinationModelMutation)
       ) {
         return json({

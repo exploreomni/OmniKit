@@ -26,12 +26,16 @@ import { PageHeader } from '@/components/layout/PageHeader';
 import { StatusChip } from '@/components/ui/StatusChip';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { Blobby } from '@/components/ui/Blobby';
-import { clearMigrationJobs, getMigrationJob, listMigrationJobs, listSavedInstances, retryDashboardSafeCopyTarget, verifyExistingDashboardPackageCopy, type JobStatus, type MigrationJob, type SavedInstancePublic } from '@/services/opsConsole';
+import { clearMigrationJobs, getVaultStatus, getMigrationJob, listMigrationJobs, listSavedInstances, retryDashboardSafeCopyTarget, verifyExistingDashboardPackageCopy, type JobStatus, type MigrationJob, type SavedInstancePublic } from '@/services/opsConsole';
 import { sanitizeHistoryExportPayload } from '@/services/historyExport';
 import type { OperationLogEntry, OperationType } from '@/types';
 import { DashboardPackageResults } from '@/components/dashboardMigration/DashboardPackageReview';
 import { DashboardPackageHistoryCounts } from '@/components/dashboardMigration/DashboardPackageHistoryCounts';
 import { dashboardPackageCopyCanVerify, dashboardPackageHistorySummary, readDashboardPackageResults } from '@/components/dashboardMigration/dashboardPackagePresentation';
+import { useSearchParams } from 'react-router';
+import { DashboardUpdateStatus } from '@/components/dashboardMigration/DashboardUpdateFlow';
+import { dashboardUpdates } from '@/services/dashboardUpdates';
+import type { DashboardUpdateReceipt } from '../../shared/dashboardUpdate';
 import { onVaultChanged, onVaultLocked } from '@/services/vaultEvents';
 
 const TYPE_CONFIG: Record<OperationType, { icon: typeof Clock; label: string; color: string }> = {
@@ -201,6 +205,10 @@ export function HistoryJobDetail({ job, destinations, onVerifyExisting, verifyin
 }
 
 export function HistoryPage() {
+  const [params, setParams] = useSearchParams();
+  const selectedUpdate = params.get('dashboardUpdate');
+  const [updates, setUpdates] = useState<DashboardUpdateReceipt[]>([]);
+  const updateRead = useRef<AbortController | null>(null);
   const { entries, clearLog } = useOperationLog();
   const [jobs, setJobs] = useState<MigrationJob[]>([]);
   const [selectedJobId, setSelectedJobId] = useState('');
@@ -219,13 +227,21 @@ export function HistoryPage() {
   async function loadJobs() {
     setLoadingJobs(true);
     setError('');
+    updateRead.current?.abort();
+    const controller = new AbortController();
+    updateRead.current = controller;
     try {
       const res = await listMigrationJobs();
+      if (controller.signal.aborted) return;
       setJobs(res.jobs);
+      const vault = await getVaultStatus();
+      if (controller.signal.aborted) return;
+      const rows = vault.unlocked ? await dashboardUpdates.history(controller.signal) : [];
+      if (!controller.signal.aborted) setUpdates(rows);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not load migration job history.');
+      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : 'Could not load migration job history.');
     } finally {
-      setLoadingJobs(false);
+      if (updateRead.current === controller) setLoadingJobs(false);
     }
   }
 
@@ -235,12 +251,14 @@ export function HistoryPage() {
 
   useEffect(() => {
     const invalidate = () => {
+      updateRead.current?.abort();
+      setUpdates([]);
       detailRequestRef.current?.abort(); verifyRequestRef.current?.abort();
       detailRequestRef.current = null; verifyRequestRef.current = null;
       setSelectedJobDetail(null); setSelectedJobId(''); setDetailInstances([]); setLoadingDetail(false); setVerifyingDocumentKeys([]); setContinuingTargetIds([]);
     };
     const stopLocked = onVaultLocked(invalidate), stopChanged = onVaultChanged(invalidate);
-    return () => { stopLocked(); stopChanged(); detailRequestRef.current?.abort(); verifyRequestRef.current?.abort(); };
+    return () => { stopLocked(); stopChanged(); updateRead.current?.abort(); detailRequestRef.current?.abort(); verifyRequestRef.current?.abort(); };
   }, []);
 
   async function openJobDetails(id: string) {
@@ -402,7 +420,38 @@ export function HistoryPage() {
         </div>
       )}
 
-      {filtered.length === 0 ? (
+      {updates.length > 0 && (typeFilter === 'all' || typeFilter === 'migration_jobs') && (
+        <section className="card space-y-3 p-5" aria-label="Dashboard updates">
+          <h2 className="text-lg font-semibold text-content-primary">Dashboard updates</h2>
+          <p className="text-xs text-content-secondary">These encrypted records stay in the vault. Completed updates are retained for 30 days and excluded from JSON exports.</p>
+          {updates.map(row => (
+            <div key={row.id} className="rounded-card border border-border p-3">
+              <button type="button" aria-expanded={selectedUpdate === row.id} className="flex w-full flex-wrap items-center justify-between gap-2 text-left text-sm"
+                onClick={() => {
+                  const next = new URLSearchParams(params);
+                  if (selectedUpdate === row.id) next.delete('dashboardUpdate');
+                  else next.set('dashboardUpdate', row.id);
+                  setParams(next, { replace: true });
+                }}>
+                <span><strong>{row.restoring ? 'Restore' : 'Update'} · {row.target.name}</strong>
+                  <span className="block break-all text-xs text-content-secondary">{row.target.url} · {new Date(row.updatedAt).toLocaleString()}</span>
+                </span>
+                <span className="font-semibold capitalize text-omni-800">{row.status} · {selectedUpdate === row.id ? 'Hide' : 'Review'}</span>
+              </button>
+              {selectedUpdate === row.id && <div className="mt-3"><DashboardUpdateStatus key={row.updatedAt} initial={row} onChange={next => {
+                setUpdates(current => [next, ...current.filter(item => item.id !== next.id)]);
+                if (next.id !== row.id) {
+                  const search = new URLSearchParams(params);
+                  search.set('dashboardUpdate', next.id);
+                  setParams(search, { replace: true });
+                }
+              }} /></div>}
+            </div>
+          ))}
+        </section>
+      )}
+
+      {filtered.length === 0 && !(updates.length && (typeFilter === 'all' || typeFilter === 'migration_jobs')) ? (
         <div className="card flex flex-col items-center justify-center py-16 animate-fadeIn">
           <img
             src={typeFilter === 'all' ? '/blobby-thinking.webp' : '/blobby-empty.png'}

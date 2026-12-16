@@ -27,6 +27,7 @@ import { ComboBox } from '@/components/ui/ComboBox';
 import { SearchInput } from '@/components/ui/SearchInput';
 import { StatusChip } from '@/components/ui/StatusChip';
 import { DashboardReadinessReview } from './DashboardReadinessReview';
+import { DashboardUpdateFlow } from './DashboardUpdateFlow';
 import { DashboardPackageConfirmations, DashboardPackageResults } from './DashboardPackageReview';
 import { dashboardPackageCopyCanVerify, dashboardPackageCreatedCounts, dashboardPackageResultsVerified, dashboardPackageReviewComplete, readDashboardPackageResults } from './dashboardPackagePresentation';
 import { dashboardReadinessIsStale, staleDashboardReadiness } from './dashboardReadinessPresentation';
@@ -255,16 +256,54 @@ function sameDocumentScope(left: string[], right: string[]): boolean {
   return left.length === expected.size && new Set(left).size === left.length && left.every((id) => expected.has(id));
 }
 
+function DashboardMoveSteps({ draft, canGo, onGo }: {
+  draft: { step: DashboardSafeCopyStep };
+  canGo: (step: DashboardSafeCopyStep) => boolean;
+  onGo: (step: DashboardSafeCopyStep) => void;
+}) {
+  return (
+    <nav className="card p-3" aria-label="Dashboard move steps">
+      <ol className="grid grid-cols-2 gap-2 xl:grid-cols-4">
+        {STEP_LABELS.map((label, index) => {
+          const step = index as DashboardSafeCopyStep;
+          const enabled = canGo(step);
+          return (
+            <li key={label}>
+              <button
+                type="button"
+                onClick={() => enabled && onGo(step)}
+                disabled={!enabled}
+                aria-current={draft.step === step ? 'step' : undefined}
+                className={`w-full rounded-button px-3 py-2.5 text-left transition motion-reduce:transition-none ${
+                  draft.step === step
+                    ? 'bg-omni-600 text-white'
+                    : enabled ? 'bg-surface-secondary text-content-secondary hover:bg-omni-50' : 'bg-surface-secondary text-content-tertiary opacity-60'
+                }`}
+              >
+                <span className="block text-[10px] font-bold uppercase tracking-[0.16em] opacity-80">Step {index + 1}</span>
+                <span className="block text-sm font-semibold">{label}</span>
+              </button>
+            </li>
+          );
+        })}
+      </ol>
+    </nav>
+  );
+}
+
 export function DashboardSafeCopyFlow() {
   const navigate = useNavigate();
   const location = useLocation();
-  const returnPlanId = new URLSearchParams(location.search).get('planId') || '';
+  const params = new URLSearchParams(location.search);
+  const returnPlanId = params.get('planId') || '';
   const { connection } = useConnection();
   const [draft, dispatchDraft] = useReducer(
     dashboardSafeCopyDraftReducer,
     undefined,
     readDashboardSafeCopyDraft,
   );
+  // Only the operation survives navigation. Never put a target URL or an approval in the copy draft.
+  const updating = params.get('operation') === 'update' && !draft.jobId;
   const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
   const [instances, setInstances] = useState<SavedInstancePublic[]>([]);
   const [sourceConnectionCatalog, setSourceConnectionCatalog] = useState<SourceConnectionCatalog>(EMPTY_SOURCE_CONNECTION_CATALOG);
@@ -543,8 +582,8 @@ export function DashboardSafeCopyFlow() {
     setSavingPlanTargetId('');
     setDeploymentPlan(null);
     planRestoreKeyRef.current = '';
-    if (returnPlanId) navigate(location.pathname, { replace: true });
-  }, [draft.requestId, draft.planId, returnPlanId, location.pathname, navigate]);
+    if (returnPlanId) navigate(updating ? `${location.pathname}?operation=update` : location.pathname, { replace: true });
+  }, [draft.requestId, draft.planId, returnPlanId, location.pathname, navigate, updating]);
 
   useEffect(() => {
     const planId = returnPlanId || draft.planId;
@@ -912,13 +951,13 @@ export function DashboardSafeCopyFlow() {
   }, [instances]);
 
   useEffect(() => {
-    if (draft.jobId || draft.step !== 1 || !activeDestinationInstanceId) return;
+    if (updating || draft.jobId || draft.step !== 1 || !activeDestinationInstanceId) return;
     const catalog = destinationCatalogs[activeDestinationInstanceId];
     if (!catalog?.loading && !catalog?.loaded && !catalog?.error) void loadDestinationCatalog(activeDestinationInstanceId);
-  }, [destinationCatalogs, activeDestinationInstanceId, draft.jobId, draft.step, loadDestinationCatalog]);
+  }, [destinationCatalogs, activeDestinationInstanceId, draft.jobId, draft.step, loadDestinationCatalog, updating]);
 
   useEffect(() => {
-    if (draft.jobId || draft.planId) return;
+    if (updating || draft.jobId || draft.planId) return;
     for (const destination of draft.destinations) {
       const catalog = destinationCatalogs[destination.instanceId];
       const instance = instances.find((row) => row.id === destination.instanceId);
@@ -929,7 +968,7 @@ export function DashboardSafeCopyFlow() {
         dispatchDraft({ type: 'update_destination', targetId: destination.targetId, patch: { connectionId: resolution.connectionId, modelId }, requestId: newDashboardSafeCopyRequestId() });
       }
     }
-  }, [destinationCatalogs, draft.destinations, draft.jobId, draft.planId, instances]);
+  }, [destinationCatalogs, draft.destinations, draft.jobId, draft.planId, instances, updating]);
 
   useEffect(() => {
     const jobId = draft.jobId;
@@ -1150,7 +1189,7 @@ export function DashboardSafeCopyFlow() {
   }
 
   async function checkReadiness() {
-    if (checkingReadiness || savingPlanTargetId || draft.jobId || submitting) return;
+    if (updating || checkingReadiness || savingPlanTargetId || draft.jobId || submitting) return;
     planAbortRef.current?.abort();
     const controller = new AbortController();
     planAbortRef.current = controller;
@@ -1261,14 +1300,14 @@ export function DashboardSafeCopyFlow() {
   }
 
   function goToStep(step: DashboardSafeCopyStep) {
-    if (draft.jobId || checkingReadiness || savingPlanTargetId || topicRepairBusy) return;
+    if ((updating && step > 1) || draft.jobId || checkingReadiness || savingPlanTargetId || topicRepairBusy) return;
     dispatchDraft({ type: 'set_step', step });
     setError('');
     setMessage('');
   }
 
   async function startMove() {
-    if (submitGuardRef.current || submitting) return;
+    if (updating || submitGuardRef.current || submitting) return;
     if (!currentPlan || checkingReadiness || savingPlanTargetId || topicRepairBusy || selectedReadyTargetIds.length === 0) {
       setError('Check readiness and explicitly select at least one ready destination before deploying.');
       return;
@@ -1479,39 +1518,76 @@ export function DashboardSafeCopyFlow() {
     );
   }
 
+  const updatesEnabled = vaultStatus?.dashboardUpdatesEnabled === true;
+  const singleSource = sourceReady && draft.selectedDocumentIds.length === 1 && sourceInstance
+    ? documents.find(row => row.identifier === draft.selectedDocumentIds[0] && row.connectionId === draft.sourceConnectionId)
+    : undefined;
+  const sourceUrl = verifiedDashboardUrl(sourceInstance?.baseUrl, singleSource?.identifier);
+
+  function chooseOperation(update: boolean) {
+    if (update === updating || checkingReadiness || submitting || (update && (!updatesEnabled || !singleSource))) return;
+    setPackageReviewReceipts({ key: '', fingerprints: {} });
+    setDeploymentConfirmations({ key: '', audience: false, dependencies: false });
+    goToStep(1);
+    const next = new URLSearchParams(location.search);
+    if (update) next.set('operation', 'update');
+    else next.delete('operation');
+    navigate({ pathname: location.pathname, search: next.toString() }, { replace: true });
+  }
+
+  const operationChoice = (updatesEnabled || updating) && (
+    <fieldset className="mt-4 grid gap-2 sm:grid-cols-2" disabled={checkingReadiness || submitting}>
+      <legend className="sr-only">Destination operation</legend>
+      {[false, true].map(update => (
+        <label key={String(update)} className={`flex items-start gap-3 rounded-card border px-4 py-3 ${update === updating ? 'border-omni-500 bg-omni-50' : 'border-border'}`}>
+          <input type="radio" name="dashboard-operation" className="mt-0.5 h-4 w-4 shrink-0 accent-omni-600"
+            checked={update === updating} disabled={update && (!updatesEnabled || !singleSource || loadingDashboardLookup)}
+            aria-label={update ? 'Update existing dashboard' : 'Create new copy'} onChange={() => chooseOperation(update)} />
+          <span>
+            <span className="block text-sm font-semibold text-content-primary">{update ? 'Update existing dashboard' : 'Create new copy'}</span>
+            <span className="mt-1 block text-xs leading-5 text-content-secondary">
+              {!update ? 'Create independent dashboards in one or more destinations.'
+                : !updatesEnabled ? 'Updates are disabled. Check History for earlier attempts.'
+                : !singleSource ? 'Select one verified source dashboard to update a destination.'
+                : 'Review a draft on one existing dashboard before publishing.'}
+            </span>
+          </span>
+        </label>
+      ))}
+    </fieldset>
+  );
+
+  if (updating && draft.step !== 0) {
+    return (
+      <DashboardUpdateFlow
+        key={JSON.stringify([dashboardScope, draft.selectedDocumentIds, vaultReviewEpoch, connection.instanceId])}
+        renderSteps={(step, back, locked) => (
+          <DashboardMoveSteps draft={{ step }} canGo={to => !locked && step !== 3 && to < step}
+            onGo={to => to === 0 ? goToStep(0) : back()} />
+        )}
+        operationChoice={operationChoice}
+        source={updatesEnabled && sourceInstance && singleSource ? {
+          instance: sourceInstance,
+          document: singleSource,
+          connectionId: draft.sourceConnectionId,
+          url: sourceUrl,
+        } : undefined}
+        destinations={destinationInstances}
+        onBack={() => goToStep(0)}
+      />
+    );
+  }
+
   return (
     <div className="space-y-5">
-      <nav className="card p-3" aria-label="Dashboard move steps">
-        <ol className="grid grid-cols-2 gap-2 xl:grid-cols-4">
-          {STEP_LABELS.map((label, index) => {
-            const step = index as DashboardSafeCopyStep;
-            const enabled = !draft.jobId && !submitting && !checkingReadiness && !savingPlanTargetId && (
-              step === 0
-              || (step === 1 && sourceReady)
-              || (step === 2 && sourceReady && destinationsReady)
-              || (step === 3 && Boolean(currentPlan) && !checkingReadiness && selectedReadyTargetIds.length > 0)
-            );
-            return (
-              <li key={label}>
-                <button
-                  type="button"
-                  onClick={() => enabled && goToStep(step)}
-                  disabled={!enabled}
-                  aria-current={draft.step === step ? 'step' : undefined}
-                  className={`w-full rounded-button px-3 py-2.5 text-left transition motion-reduce:transition-none ${
-                    draft.step === step
-                      ? 'bg-omni-600 text-white'
-                      : enabled ? 'bg-surface-secondary text-content-secondary hover:bg-omni-50' : 'bg-surface-secondary text-content-tertiary opacity-60'
-                  }`}
-                >
-                  <span className="block text-[10px] font-bold uppercase tracking-[0.16em] opacity-80">Step {index + 1}</span>
-                  <span className="block text-sm font-semibold">{label}</span>
-                </button>
-              </li>
-            );
-          })}
-        </ol>
-      </nav>
+      <DashboardMoveSteps draft={draft} onGo={goToStep}
+        canGo={step => !draft.jobId && !submitting && !checkingReadiness && !savingPlanTargetId && (
+          step === 0
+          || (step === 1 && sourceReady)
+          || (!updating && step === 2 && sourceReady && destinationsReady)
+          || (!updating && step === 3 && Boolean(currentPlan) && selectedReadyTargetIds.length > 0)
+        )}
+      />
 
       {error && <div role="alert" className="rounded-card border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div>}
       {message && <div role="status" aria-live="polite" className="rounded-card border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-900">{message}</div>}
@@ -1523,7 +1599,8 @@ export function DashboardSafeCopyFlow() {
               Choose dashboards
             </h2>
             <p className="mt-1 text-sm text-content-secondary">
-              Choose a source connection, then add dashboards by link or identifier. Browse the full accessible catalog only when you need to find a dashboard.
+              {updating ? 'Choose one source dashboard for the update. You can change the operation in Choose destinations.'
+                : 'Choose a source connection, then add dashboards by link or identifier. Browse the full accessible catalog only when you need to find a dashboard.'}
             </p>
             <div className="mt-5 grid gap-4 md:grid-cols-2">
               <div>
@@ -1695,6 +1772,14 @@ export function DashboardSafeCopyFlow() {
             <div className="mt-4 flex flex-col gap-3 border-t border-border pt-4 sm:flex-row sm:items-center sm:justify-between">
               <div className="text-sm font-semibold text-content-primary">
                 {draft.selectedDocumentIds.length} dashboard{draft.selectedDocumentIds.length === 1 ? '' : 's'} selected
+                {updatesEnabled && singleSource && sourceUrl && (
+                  <p className="mt-1 break-words text-xs font-normal text-content-secondary">
+                    <a className="text-omni-700 underline" href={sourceUrl} target="_blank" rel="noopener noreferrer">
+                      Open {singleSource.name} <ExternalLink size={12} aria-hidden="true" className="inline" />
+                    </a>
+                    {singleSource.updatedAt && ` · Last changed ${new Date(singleSource.updatedAt).toLocaleString()}`}
+                  </p>
+                )}
               </div>
               <button
                 type="button"
@@ -1722,6 +1807,7 @@ export function DashboardSafeCopyFlow() {
               </div>
               <span className="rounded-full bg-omni-50 px-3 py-1 text-xs font-semibold text-omni-800">{draft.destinations.length} destinations</span>
             </div>
+            {operationChoice}
             {draft.destinations.length === 0 && (
               <div className="mt-5 rounded-card border border-dashed border-border bg-surface-secondary p-6 text-center">
                 <Database size={24} className="mx-auto text-omni-600" aria-hidden="true" />
