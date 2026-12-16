@@ -176,6 +176,8 @@ export interface OmniFolderRecord {
 export interface OmniDocumentRecord {
   id: string;
   identifier: string;
+  /** Opt-in comparison evidence. Never expose raw owner IDs or returned signed URLs. */
+  updateEvidence?: { pathMatches: boolean; metadataHash: string; stableDocumentId?: string };
   /** Native document UUID, distinct from the legacy slug-valued id. Never inferred from identifier. */
   documentId?: string;
   name: string;
@@ -220,8 +222,11 @@ export interface OmniFolderInventoryResult {
   pagination: OmniDocumentInventoryPagination;
 }
 
+// The strict read API can report ownership. Never make OWNER a writable role.
+type DocumentInventoryPrincipal = Omit<OmniDocumentAccessPrincipal, 'role'> & { role: OmniContentRole | 'OWNER' };
+
 export interface OmniDocumentAccessInventoryResult {
-  principals: OmniDocumentAccessPrincipal[];
+  principals: DocumentInventoryPrincipal[];
   pagination: OmniDocumentInventoryPagination;
 }
 
@@ -1261,7 +1266,19 @@ function mergeDashboardDownloadFilters(...groups: OmniDashboardDownloadFilter[][
   return Array.from(seen.values()).sort((a, b) => (a.label || a.field).localeCompare(b.label || b.field));
 }
 
-function normalizeOmniDocumentRecords(all: unknown[]): OmniDocumentRecord[] {
+function documentUpdateEvidence(row: Record<string, unknown>, slug: string, origin: string) {
+  const route = origin + '/dashboards/' + slug;
+  if (typeof row.url !== 'string' || (row.url !== route && row.url !== route + '/')) {
+    return { pathMatches: false, metadataHash: '' };
+  }
+  const owner = firstString(nested(row, 'owner', 'id'), row.ownerId);
+  return {
+    pathMatches: true, stableDocumentId: firstString(row.stableDocumentId, row.stable_document_id),
+    metadataHash: createHash('sha256').update(JSON.stringify([route, owner, row.scope])).digest('hex'),
+  };
+}
+
+function normalizeOmniDocumentRecords(all: unknown[], updateOrigin?: string): OmniDocumentRecord[] {
   return all.map((raw) => {
     const row = raw as Record<string, unknown>;
     const content = isRecord(row.content) ? row.content : {};
@@ -1270,6 +1287,7 @@ function normalizeOmniDocumentRecords(all: unknown[]): OmniDocumentRecord[] {
     return {
       id,
       identifier: id,
+      ...(updateOrigin ? { updateEvidence: documentUpdateEvidence(row, id, updateOrigin) } : {}),
       documentId: firstString(row.documentId, row.document_id, row.id, row.uuid),
       name: String(row.name ?? row.title ?? id),
       connectionId: firstString(row.connectionId, row.connection_id, nested(row, 'connection', 'id')),
@@ -2009,6 +2027,7 @@ export class OmniClient {
 
   async listDocumentInventory(
     options: {
+      includeUpdateEvidence?: boolean;
       includeLabels?: boolean;
       folderId?: string;
       onProgress?: (progress: OmniDocumentInventoryProgress) => void;
@@ -2055,7 +2074,7 @@ export class OmniClient {
           + retryReservePages * (this.requestTimeoutMs + 500);
       },
     });
-    const documents = normalizeOmniDocumentRecords(result.records);
+    const documents = normalizeOmniDocumentRecords(result.records, options.includeUpdateEvidence ? new URL(this.instance.baseUrl).origin : undefined);
     if (documents.length !== result.pagination.returnedRecords) throw new OmniPaginationError();
     return {
       documents,
@@ -2403,16 +2422,17 @@ export class OmniClient {
       maxPageBytes: DOCUMENT_INVENTORY_MAX_PAGE_BYTES,
       maxTotalBytes: DOCUMENT_INVENTORY_MAX_TOTAL_BYTES,
     });
-    const principals = result.records.map((raw): OmniDocumentAccessPrincipal | null => {
+    const principals = result.records.map((raw): DocumentInventoryPrincipal | null => {
       if (!isRecord(raw)) return null;
       const id = firstString(raw.id);
       const name = firstString(raw.name, raw.email);
       const type = raw.type === 'userGroup' ? 'userGroup' : raw.type === 'user' ? 'user' : undefined;
       const rawRole = firstString(raw.role);
-      const role: OmniContentRole | undefined = rawRole === 'NO_ACCESS'
+      const role: DocumentInventoryPrincipal['role'] | undefined = rawRole === 'NO_ACCESS'
         || rawRole === 'VIEWER'
         || rawRole === 'EDITOR'
         || rawRole === 'MANAGER'
+        || (rawRole === 'OWNER' && raw.isOwner === true && type === 'user' && raw.accessSource === 'direct')
         ? rawRole
         : undefined;
       const accessSource = raw.accessSource === 'folder' ? 'folder' : raw.accessSource === 'direct' ? 'direct' : undefined;
@@ -2443,7 +2463,7 @@ export class OmniClient {
           },
         } : {}),
       };
-    }).filter((principal): principal is OmniDocumentAccessPrincipal => Boolean(principal));
+    }).filter((principal): principal is DocumentInventoryPrincipal => Boolean(principal));
     if (principals.length !== result.pagination.returnedRecords) throw new OmniPaginationError();
     return { principals, pagination: result.pagination };
   }
@@ -3174,6 +3194,15 @@ export class OmniClient {
     await this.documentsV2().updateDescription(identifier, body.description);
   }
 
+  async listDocumentDrafts(identifier: string, signal?: AbortSignal): Promise<Record<string, unknown>[]> {
+    const response = await this.request('GET', `/api/v1/documents/${encodeURIComponent(identifier)}/drafts`, { signal });
+    const { data } = await readBoundedJsonResponse(response, 2 * 1024 * 1024, {
+      signal: this.combinedSignal(signal), timeoutMs: this.requestTimeoutMs,
+    });
+    if (!Array.isArray(data) || !data.every(isRecord)) throw new Error('The draft list could not be verified.');
+    return data;
+  }
+
   async getDocumentStateV2(documentId: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
     const state = await this.documentsV2(signal).getState(documentId);
     throwIfAborted(this.combinedSignal(signal));
@@ -3187,16 +3216,20 @@ export class OmniClient {
     return state;
   }
 
-  async createDocumentDraft(documentId: string, patch: DocumentV2Patch): Promise<OmniDocumentDraftResult> {
-    return this.documentsV2().createDraft(documentId, patch);
+  async createDocumentDraft(documentId: string, patch: DocumentV2Patch, guard?: OmniWriteDispatchGuard): Promise<OmniDocumentDraftResult> {
+    return this.documentsV2(undefined, guard).createDraft(documentId, patch);
   }
 
-  async patchDocumentDraft(documentId: string, draftId: string, patch: DocumentV2Patch): Promise<void> {
-    await this.documentsV2().patchDraft(documentId, draftId, patch);
+  async patchDocumentDraft(documentId: string, draftId: string, patch: DocumentV2Patch, guard?: OmniWriteDispatchGuard): Promise<void> {
+    await this.documentsV2(undefined, guard).patchDraft(documentId, draftId, patch);
   }
 
   async publishDocumentDraft(documentId: string): Promise<void> {
     await this.documentsV2().publishDraft(documentId);
+  }
+
+  async publishDashboardUpdate(documentId: string, guard: OmniWriteDispatchGuard) {
+    return this.documentsV2(undefined, guard).publishDraft(documentId);
   }
 
   async requestDeleteDocument(identifier: string): Promise<void> {

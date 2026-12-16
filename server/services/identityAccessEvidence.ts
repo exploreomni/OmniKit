@@ -113,7 +113,7 @@ export interface IdentityAccessDocumentEvidence {
   principalType: 'user' | 'group';
   principalId: string;
   principalName: string;
-  role: IdentityAccessContentRole;
+  role: IdentityAccessContentRole | 'OWNER';
   accessSource: 'direct' | 'folder';
   accessBoost: boolean;
   isOwner: boolean;

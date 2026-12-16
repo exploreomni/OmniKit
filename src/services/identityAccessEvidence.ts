@@ -100,7 +100,7 @@ export interface IdentityAccessDocumentEvidence {
   principalType: IdentityAccessPrincipalType;
   principalId: string;
   principalName: string;
-  role: IdentityAccessContentRole;
+  role: IdentityAccessContentRole | 'OWNER';
   accessSource: 'direct' | 'folder';
   accessBoost: boolean;
   isOwner: boolean;
@@ -301,7 +301,8 @@ function parseDocumentAccess(value: unknown): IdentityAccessDocumentEvidence[] {
     const principalType = exactString(entry.principalType, ['user', 'group'] as const);
     const principalId = safeString(entry.principalId, 500);
     const principalName = safeString(entry.principalName, 500);
-    const role = exactString(entry.role, IDENTITY_ACCESS_CONTENT_ROLES);
+    const role = entry.role === 'OWNER' && entry.isOwner === true && principalType === 'user' && entry.accessSource === 'direct'
+      ? 'OWNER' : exactString(entry.role, IDENTITY_ACCESS_CONTENT_ROLES);
     const accessSource = exactString(entry.accessSource, ['direct', 'folder'] as const);
     const relationship = exactString(entry.relationship, ['direct', 'group'] as const);
     if (!principalType || !principalId || !principalName || !role || !accessSource || !relationship || typeof entry.accessBoost !== 'boolean' || typeof entry.isOwner !== 'boolean' || entry.classification !== 'observed') {

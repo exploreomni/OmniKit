@@ -166,9 +166,16 @@ async function boundModel(client: OmniClient, modelId: string, kind: string, bas
   return found[0];
 }
 
-export async function loadDashboardPackage(client: OmniClient, documentId: string, signal?: AbortSignal): Promise<DashboardPackage> {
+export async function loadDashboardLocalModel(client: OmniClient, modelId: string, scope: DashboardPackageLocalModel['scope'],
+  parentId: string, connectionId: string, signal?: AbortSignal): Promise<DashboardPackageLocalModel> {
+  await boundModel(client, modelId, scope === 'workbook' ? 'WORKBOOK' : 'QUERY', parentId, connectionId, signal);
+  const snapshot = await client.getModelYaml(modelId, { mode: 'extension', fullyResolved: false, includeChecksums: true, signal });
+  return { sourceModelId: modelId, scope, files: files(snapshot) };
+}
+
+export async function loadDashboardPackage(client: OmniClient, documentId: string, signal?: AbortSignal, published?: Record<string, unknown>): Promise<DashboardPackage> {
   if (!id(documentId)) fail('A selected dashboard identity is required.');
-  const state = await client.getDocumentStateV2(documentId, signal);
+  const state = published ?? await client.getDocumentStateV2(documentId, signal);
   const native = payload(await client.exportDocument(documentId, signal));
   const workbook = native.workbookModel as Record<string, unknown>;
   const sharedModelId = propertyIdentity(state, ['modelId', 'baseModelId']);
@@ -188,9 +195,8 @@ export async function loadDashboardPackage(client: OmniClient, documentId: strin
   if (queryIds.some(key => !referenced.has(key)) || [...referenced].some(key => !Object.hasOwn(queryModels, key))) fail('Query models are not completely bound to selected dashboard tiles.');
   const localModels: DashboardPackageLocalModel[] = [];
   for (const local of [{ modelId: workbookModelId, scope: 'workbook' as const }, ...queryIds.sort().map(modelId => ({ modelId, scope: 'query' as const }))]) {
-    await boundModel(client, local.modelId, local.scope === 'workbook' ? 'WORKBOOK' : 'QUERY', local.scope === 'workbook' ? sharedModelId : workbookModelId, connectionId, signal);
-    const snapshot = await client.getModelYaml(local.modelId, { mode: 'extension', fullyResolved: false, includeChecksums: true, signal });
-    localModels.push({ sourceModelId: local.modelId, scope: local.scope, files: files(snapshot) });
+    localModels.push(await loadDashboardLocalModel(client, local.modelId, local.scope,
+      local.scope === 'workbook' ? sharedModelId : workbookModelId, connectionId, signal));
   }
   const topics = new Set(tiles.flatMap(tile => tile.topicName ? [tile.topicName] : []));
   const name = (native.document as Record<string, unknown>).name as string;

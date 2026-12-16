@@ -1,3 +1,6 @@
+import { dashboardUpdateAction } from '../services/dashboardUpdates';
+import { DashboardUpdateError, hasOpenDashboardUpdate } from '../services/dashboardUpdateStore';
+import { OmniClientError } from '../services/omniClient';
 import { jsonHeaders, sseHeaders } from '../security';
 import { previewDashboardTopicRepair, approveDashboardTopicRepair } from '../services/dashboardTopicRepair';
 import { createDashboardDeploymentPlan, getDashboardDeploymentPlan, recheckDashboardDeploymentPlan, deployDashboardDeploymentPlan, linkDashboardModelRepair, updateDashboardDeploymentPlan, previewDashboardDeploymentPackage } from '../services/dashboardDeploymentPlans';
@@ -579,6 +582,28 @@ export async function migrationJobsHandler(
     const path = url.pathname.replace(/^\/api\/migration-jobs\/?/, '');
     const parts = path.split('/').filter(Boolean);
 
+    if (parts[0] === 'dashboard-updates') {
+      const locked = requireUnlocked();
+      if (locked) return locked;
+      if (req.method !== 'POST' || parts.length !== 2 || url.search) return json({ error: 'Invalid update route.' }, 400);
+      try {
+        const response = json(await dashboardUpdateAction(parts[1], await safeCopyBodyJson(req), req.signal));
+        response.headers.set('Cache-Control', 'no-store');
+        return response;
+      } catch (error) {
+        if (!isVaultUnlocked()) return json({ error: 'Unlock the vault to continue.' }, 423);
+        if (error instanceof DashboardUpdateError) return json({ error: error.message }, error.status);
+        if (error instanceof OmniClientError) {
+          const message = error.status === 401 ? 'The saved credential expired or was rejected.'
+            : error.status === 403 ? 'The credential cannot read or edit the dashboard, its access list or its model.'
+              : error.status === 404 ? 'The selected document or a required dependency is unavailable.'
+                : 'Omni could not complete this operation. Check History before retrying.';
+          return json({ error: message }, [401, 403, 404, 409].includes(error.status) ? error.status : 502);
+        }
+        return json({ error: 'The dashboard or model evidence could not be verified. Check History before retrying.' }, 409);
+      }
+    }
+
     if (parts[0] === 'deployment-plans') {
       const locked = requireUnlocked();
       if (locked) return locked;
@@ -640,6 +665,7 @@ export async function migrationJobsHandler(
       const locked = requireUnlocked();
       if (locked) return locked;
       const storedJobs = listStoredJobs(Number.MAX_SAFE_INTEGER);
+      if (hasOpenDashboardUpdate()) return json({ error: 'Verify the open dashboard update before clearing history.' }, 409);
       if (storedJobs.some((job) => job.workflow === 'model')) {
         return json({ error: 'Model branch receipts and legacy migration history are retained read-only and cannot be cleared.', code: 'MODEL_HISTORY_READ_ONLY' }, 409);
       }

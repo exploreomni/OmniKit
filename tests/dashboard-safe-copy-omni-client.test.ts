@@ -200,6 +200,17 @@ test('safe-copy direct-access inventory is complete, cursor-bound, and explicitl
   }
 });
 
+test('document inventory recognizes an explicit direct owner without adding a permission grant role', async () => {
+  const principal = { id: 'user-owner', name: 'Owner', type: 'user', role: 'OWNER', accessSource: 'direct', accessBoost: false, isOwner: true };
+  const inventory = (row: typeof principal) => client(async () => jsonResponse({
+    principals: [row], pageInfo: pageInfo({ totalRecords: 1, hasNextPage: false }),
+  })).listDocumentAccessInventory('document-a');
+  assert.deepEqual((await inventory(principal)).principals, [principal]);
+  await assert.rejects(inventory({ ...principal, isOwner: false }), OmniPaginationError);
+  await assert.rejects(inventory({ ...principal, type: 'userGroup' }), OmniPaginationError);
+  await assert.rejects(inventory({ ...principal, accessSource: 'folder' }), OmniPaginationError);
+});
+
 test('safe-copy direct-access inventory fails closed when Omni returns a folder grant or unsupported role', async () => {
   for (const principal of [{
     id: 'folder-user',

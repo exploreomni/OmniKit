@@ -20,3 +20,10 @@ export function isLegacyDashboardMigratorInternalEnabled(
 ): boolean {
   return environment.OMNIKIT_LEGACY_DASHBOARD_MIGRATOR_INTERNAL === 'true';
 }
+
+/** Draft first. Publishing requires an operator-configured exclusive editing window. */
+export function dashboardUpdateMode(environment: DashboardMigrationFeatureFlagEnvironment = process.env) {
+  if (!isDashboardSafeCopyV1Enabled(environment)) return 'off';
+  const value = environment.OMNIKIT_DASHBOARD_UPDATES ?? 'review';
+  return value === 'publish' || value === 'review' ? value : 'off';
+}
