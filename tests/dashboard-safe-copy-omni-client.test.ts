@@ -200,15 +200,27 @@ test('safe-copy direct-access inventory is complete, cursor-bound, and explicitl
   }
 });
 
-test('document inventory recognizes an explicit direct owner without adding a permission grant role', async () => {
-  const principal = { id: 'user-owner', name: 'Owner', type: 'user', role: 'OWNER', accessSource: 'direct', accessBoost: false, isOwner: true };
-  const inventory = (row: typeof principal) => client(async () => jsonResponse({
-    principals: [row], pageInfo: pageInfo({ totalRecords: 1, hasNextPage: false }),
-  })).listDocumentAccessInventory('document-a');
-  assert.deepEqual((await inventory(principal)).principals, [principal]);
-  await assert.rejects(inventory({ ...principal, isOwner: false }), OmniPaginationError);
-  await assert.rejects(inventory({ ...principal, type: 'userGroup' }), OmniPaginationError);
-  await assert.rejects(inventory({ ...principal, accessSource: 'folder' }), OmniPaginationError);
+test('document inventory preserves explicit user ownership and enforces the requested access source', async () => {
+  const direct = { id: 'user-owner', name: 'Owner', type: 'user', role: 'OWNER', accessSource: 'direct', accessBoost: false, isOwner: true };
+  const folder = { ...direct, accessSource: 'folder', folderInfo: { id: 'folder-a', name: 'Reports' } };
+  const inventory = (principals: Record<string, unknown>[], accessSource?: 'direct' | 'folder') =>
+    client(async (_input, init) => {
+      assert.equal(init?.method, 'GET');
+      return jsonResponse({ principals, pageInfo: pageInfo({ totalRecords: principals.length, hasNextPage: false }) });
+    }).listDocumentAccessInventory('document-a', { accessSource });
+
+  const result = await inventory([direct, folder]);
+  assert.deepEqual(result.principals, [direct, folder]);
+  assert.equal(result.pagination.complete, true);
+  assert.equal(result.pagination.returnedRecords, 2);
+  assert.deepEqual((await inventory([folder], 'folder')).principals, [folder]);
+  await assert.rejects(inventory([folder], 'direct'), OmniPaginationError);
+  await assert.rejects(inventory([direct], 'folder'), OmniPaginationError);
+  await assert.rejects(inventory([{ ...direct, accessSource: 'unknown' }]), OmniPaginationError);
+  for (const owner of [direct, folder]) {
+    await assert.rejects(inventory([{ ...owner, isOwner: false }]), OmniPaginationError);
+    await assert.rejects(inventory([{ ...owner, type: 'userGroup' }]), OmniPaginationError);
+  }
 });
 
 test('safe-copy direct-access inventory fails closed when Omni returns a folder grant or unsupported role', async () => {

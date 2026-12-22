@@ -1,6 +1,7 @@
 import type { DashboardUpdateInput, DashboardUpdateReceipt } from '../../shared/dashboardUpdate';
 import { dashboardUpdateMode } from './dashboardMigrationFeatureFlags';
-import { dashboardUpdateFingerprint, dashboardUpdateIntermediates } from './dashboardUpdateDiff';
+import { dashboardThemeFingerprint } from './dashboardPackageTransport';
+import { bindDraftPatch, dashboardUpdateFingerprint, dashboardUpdateIntermediates } from './dashboardUpdateDiff';
 import {
   credentials, draftBindings, identifier, listUpdateTargets, parseUpdateInput, publishedIdentity, readPublished, reviewUpdate, savedInstance,
 } from './dashboardUpdateEvidence';
@@ -9,13 +10,14 @@ import {
   type DashboardUpdateApproval, type DashboardUpdateEntry,
 } from './dashboardUpdateStore';
 import { packageHash } from './dashboardPackagePlan';
+import { readUpdateSchema } from './dashboardUpdateSchema';
 import { listJobs } from './jobStore';
 import { hasUnresolvedMigrationDestinationModelMutation, reserveMigrationDestinationModels } from './migrationScopeReservation';
 import { listInstances, VAULT_SESSION_ABORT_SIGNAL } from './nativeVault';
 import { OmniClient, OmniClientError, type OmniWriteDispatchGuard } from './omniClient';
 
 type Review = Awaited<ReturnType<typeof reviewUpdate>>;
-type Approval = { approval: DashboardUpdateApproval; session: AbortSignal; expires: number };
+type Approval = { approval: DashboardUpdateApproval; session: AbortSignal; expires: number; sqlKeys: string[] };
 const approvals = new Map<string, Approval>();
 const active = new Set<string>();
 
@@ -24,11 +26,16 @@ function requireUpdate(condition: unknown, message: string): asserts condition {
 }
 
 async function preview(input: DashboardUpdateInput, restore?: DashboardUpdateEntry, signal?: AbortSignal) {
-  const { preview, approval, patches, session } = await reviewUpdate(input, restore, signal);
+  const { preview, approval, patches, session, target } = await reviewUpdate(input, restore, signal);
+  if (!preview.diff.blockers.length && await mainDraft(target.client, preview.target.identifier)) {
+    preview.diff.blockers.push('This dashboard already has a main draft. Resolve it in Omni and review again.');
+    preview.unchanged = false;
+  }
+  session.throwIfAborted();
   if (!preview.unchanged && !preview.diff.blockers.length && patches.length) {
     for (const [id, row] of approvals) if (row.session.aborted || row.expires <= Date.now()) approvals.delete(id);
     if (approvals.size >= 100) approvals.delete(approvals.keys().next().value!);
-    approvals.set(preview.id, { approval, session, expires: Date.now() + 15 * 60_000 });
+    approvals.set(preview.id, { approval, session, expires: Date.now() + 15 * 60_000, sqlKeys: preview.diff.sqlKeys ?? [] });
   }
   return preview;
 }
@@ -89,10 +96,12 @@ function guard(entry: DashboardUpdateEntry, review: Review, operation: NonNullab
 
 async function mainDraft(client: OmniClient, slug: string) {
   const rows = await client.listDocumentDrafts(slug);
+  const branch = (value: unknown) => value === null
+    || (!!value && typeof value === 'object' && 'id' in value && identifier(value.id));
   requireUpdate(rows.every(row => row.publishedIdentifier === slug && identifier(row.identifier)
-    && row.status === 'active' && Object.hasOwn(row, 'branch') && Object.hasOwn(row, 'orgBranch')),
+    && row.status === 'active' && branch(row.branch) && (!Object.hasOwn(row, 'orgBranch') || branch(row.orgBranch))),
   'The draft list cannot be tied to the selected dashboard.');
-  const main = rows.filter(row => row.branch === null && row.orgBranch === null);
+  const main = rows.filter(row => row.branch === null && row.orgBranch == null);
   requireUpdate(main.length <= 1, 'Multiple main drafts were returned. Review the dashboard in Omni.');
   return main[0];
 }
@@ -123,12 +132,13 @@ async function checkBaseline(entry: DashboardUpdateEntry, review: Review) {
   const { client } = review.target;
   const [live, exported] = await Promise.all([client.getDocumentStateV2(target.identifier), client.exportDocument(target.identifier)]);
   requireUpdate(publishedIdentity(target.identifier, live, exported) === target.stableDocumentId
+    && dashboardThemeFingerprint(exported) === review.target.themeHash
     && live.workbookModelId === entry.approval.targetWorkbookId
     && dashboardUpdateFingerprint(live, entry.approval.targetQueries) === entry.approval.targetHash,
   'Production changed during draft preparation.');
 }
 
-async function prepare(id: string, removals: unknown, signal?: AbortSignal) {
+async function prepare(id: string, removals: unknown, approvedSqlKeys: unknown, signal?: AbortSignal) {
   const existing = findUpdate(id);
   if (existing) return publicReceipt(existing);
   const saved = approvals.get(id);
@@ -137,6 +147,10 @@ async function prepare(id: string, removals: unknown, signal?: AbortSignal) {
   requireUpdate(Array.isArray(removals) && removals.length <= 500 && removals.every(identifier)
     && packageHash([...removals].sort()) === packageHash([...saved.approval.input.removeKeys].sort()),
   'Confirm exactly the production-only tiles listed for removal.');
+  const sqlKeys = approvedSqlKeys === undefined ? [] : approvedSqlKeys;
+  requireUpdate(Array.isArray(sqlKeys) && sqlKeys.length === saved.sqlKeys.length && sqlKeys.every(identifier)
+    && packageHash([...sqlKeys].sort()) === packageHash([...saved.sqlKeys].sort()),
+  'Review the saved SQL in Omni and approve exactly the SQL tiles listed in the preview.');
   const review = await recheck(saved.approval, signal);
   saved.session.throwIfAborted();
   const { target, approval, patches } = review;
@@ -168,7 +182,9 @@ async function prepare(id: string, removals: unknown, signal?: AbortSignal) {
           entry.receipt.draftIdentifier = result.draftIdentifier;
           saveUpdate(entry);
         } else {
-          await client.patchDocumentDraft(parent, entry.receipt.draftIdentifier!, patches[index], guard(entry, review, 'patch', signal, index));
+          requireUpdate(entry.draftModelId, 'The draft workbook could not be verified.');
+          const patch = bindDraftPatch(patches[index], approval.targetWorkbookId, entry.draftModelId);
+          await client.patchDocumentDraft(parent, entry.receipt.draftIdentifier!, patch, guard(entry, review, 'patch', signal, index));
         }
         const final = index === patches.length - 1;
         const hash = await checkDraft(entry, client, final ? approval.expectedHash : expected[index]);
@@ -198,16 +214,18 @@ async function verify(entry: DashboardUpdateEntry, signal?: AbortSignal, closing
   const session = instance[VAULT_SESSION_ABORT_SIGNAL]!;
   requireUpdate(new URL(instance.baseUrl).origin === new URL(receipt.target.url).origin, 'The saved destination host changed.');
   const live = await readPublished(instance, receipt.target.identifier, true, signal);
+  const schema = approval.sharedSchemaHash ? await readUpdateSchema(live) : undefined;
   session.throwIfAborted();
   if (!receipt.target.stableDocumentId || live.identity.stableDocumentId !== receipt.target.stableDocumentId
+    || schema?.hash !== approval.sharedSchemaHash
     || live.protectedHash !== approval.protectedHash || entry.publicationMismatch) {
-    return finish(entry, 'unverified', 'Production identity, access, model or publication evidence differs. Inspect the original dashboard in Omni.');
+    return finish(entry, 'unverified', 'Production identity, access, theme, model or publication evidence differs. Inspect the original dashboard in Omni.');
   }
   if (live.hash === approval.expectedHash) {
     if (!entry.draftModelId || live.state.workbookModelId !== entry.draftModelId) {
       return finish(entry, 'unverified', 'The content matches but the published workbook is not the verified draft version.');
     }
-    return finish(entry, 'verified', 'Published content, production ID, model, access and dashboard path verified. Check the embed in the original application.');
+    return finish(entry, 'verified', 'Published content, production ID, model, access, theme and dashboard path verified. Check the embed in the original application.');
   }
   if (live.hash !== approval.targetHash || live.state.workbookModelId !== approval.targetWorkbookId) {
     return finish(entry, 'unverified', 'Live content differs from both reviewed versions. Review intervening edits in Omni.');
@@ -271,6 +289,8 @@ export async function dashboardUpdateAction(action: string, body: unknown, signa
     history: [], prepare: ['id', 'confirmDraft', 'approvedRemovals'], publish: ['id', 'draftIdentifier', 'confirmExclusiveEditing'],
     verify: ['id'], restore: ['id'], close: ['id', 'confirmNoDraft'],
   };
+  if (action === 'preview' && Object.hasOwn(raw, 'includeDescription')) allowed.preview.push('includeDescription');
+  if (action === 'prepare' && Object.hasOwn(raw, 'approvedSqlKeys')) allowed.prepare.push('approvedSqlKeys');
   if (!Object.hasOwn(allowed, action) || Object.keys(raw).length !== allowed[action].length
     || !allowed[action].every(key => Object.hasOwn(raw, key))) {
     throw new DashboardUpdateError('Invalid dashboard update operation.', 400);
@@ -283,7 +303,7 @@ export async function dashboardUpdateAction(action: string, body: unknown, signa
   requireUpdate(identifier(id) && !active.has(id), 'An operation is already running or the review is invalid. Check History.');
   active.add(id);
   try {
-    if (action === 'prepare' && raw.confirmDraft === true) return await prepare(id, raw.approvedRemovals, signal);
+    if (action === 'prepare' && raw.confirmDraft === true) return await prepare(id, raw.approvedRemovals, raw.approvedSqlKeys, signal);
     const entry = requiredEntry(id);
     if (action === 'publish' && raw.confirmExclusiveEditing === true) return await publish(entry, raw.draftIdentifier, signal);
     if (action === 'verify') return await verify(entry, signal);

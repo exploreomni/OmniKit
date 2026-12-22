@@ -10,12 +10,13 @@ type Plan = { patches: DocumentV2Patch[]; expected: Row; diff: DashboardUpdateDi
 export type DashboardQueryBindings = Record<string, { id: string; hash: string }>;
 type Options = {
   removeKeys: string[];
+  includeDescription?: boolean;
   sourceConnectionId?: string;
   targetConnectionId?: string;
   sourceQueries?: DashboardQueryBindings;
   targetQueries?: DashboardQueryBindings;
 };
-type Bindings = { modelId: unknown; workbookModelId: unknown; connectionId?: string; queryModels: Map<Row, string> };
+type Bindings = { modelId: unknown; workbookModelId: unknown; connectionId?: string; queryModels: Map<Row, string>; directQueries: Set<unknown> };
 const record = (value: unknown): value is Row => !!value && typeof value === 'object' && !Array.isArray(value);
 const text = (value: unknown): value is string => typeof value === 'string' && !!value.trim();
 const modelKey = /^(?:(?:base|shared|workbook)_?)?model_?(?:extension_?)?id$/i;
@@ -23,6 +24,7 @@ const tileRef = /^(?:(?:source|target)?queryPresentation(?:Key|Id)|queryIdentifi
 const controlRef = /^(?:control|filter)(?:Key|Id)s?$/i;
 const presentationLimit = 48;
 const settingsKeys = new Set(['controlBar', 'crossfilterEnabled', 'customText', 'facetFilters', 'refreshInterval', 'runQueriesOn']);
+const destinationThemeKeys = new Set(['theme', 'themeId', 'customTheme', 'customThemeId', 'dashboardCustomTheme']);
 
 class ReviewRequired extends Error {}
 function check(condition: unknown, message: string): asserts condition {
@@ -34,6 +36,28 @@ const extensionFields = ['model_extension_id', 'modelExtensionId'] as const;
 function verifiedExtension(query: Row, binding: DashboardQueryBindings[string]) {
   const fields = extensionFields.filter(field => Object.hasOwn(query, field));
   if (fields.length === 1 && text(binding.id) && text(binding.hash) && query[fields[0]] === binding.id) return fields[0];
+}
+
+// Compare the paths as well as the values after translating to destination IDs.
+// Replacing a tile by key must not drop or change the scope of an existing binding.
+function bindingPaths(query: unknown) {
+  const paths = new Map<string, unknown>();
+  function visit(value: unknown, path: string[]) {
+    if (!record(value) && !Array.isArray(value)) return;
+    for (const [key, child] of Object.entries(value)) {
+      if (modelKey.test(key) || key === 'connectionId' || key === 'connection_id') {
+        if (child != null) paths.set(JSON.stringify([...path, key]), child);
+      } else visit(child, [...path, key]);
+    }
+  }
+  visit(query, []);
+  return paths;
+}
+
+/** Subsequent chunks target the verified draft workbook. Never rewrite arbitrary matching strings. */
+export function bindDraftPatch(patch: DocumentV2Patch, publishedWorkbook: string, draftWorkbook: string): DocumentV2Patch {
+  return JSON.parse(JSON.stringify(patch, (key, value) =>
+    modelKey.test(key) && value === publishedWorkbook ? draftWorkbook : value));
 }
 
 // Only strip server-managed fields on the tile itself. A query-local ID is
@@ -80,17 +104,59 @@ export function dashboardUpdateIntermediates(state: Row, patches: DocumentV2Patc
   });
 }
 
+// This is a structural screen for existing SQL tiles, not a SQL parser.
+// The operator must review the actual saved SQL and approve these exact tile keys.
+function editedSql(tile: Tile) {
+  const sql = tile.query?.userEditedSQL;
+  if (sql == null || sql === '') return false;
+  check(text(sql) && /^(?:select|with)\b/i.test(sql.trimStart())
+    && !sql.trimEnd().replace(/;$/, '').includes(';')
+    && !/\b(?:insert|update|delete|truncate|create|alter|drop|merge|grant|revoke|execute|call|copy|unload|into)\b/i.test(sql),
+  'Review this SQL in Omni. Only a single SELECT or WITH query can be considered for an existing SQL tile.');
+  return true;
+}
+
+// Match the whole semantic projection, including the precise field tokens and
+// topic. A previously saved expression does not make a semantic tab raw SQL.
+function isParsedProjection(previous: Tile, next: Tile): boolean {
+  const name = next.topicName;
+  if (!text(name) || !/^[A-Za-z_][\w/]*$/.test(name)) return false;
+  for (const tile of [previous, next]) {
+    if (tile.isSql !== false || (tile.type ?? 'query') !== 'query' || tile.topicName !== name
+      || tile.query?.join_paths_from_topic_name !== name
+      || extensionFields.some(field => tile.query?.[field] != null)) return false;
+  }
+  const fields = next.query?.fields;
+  const sql = next.query?.userEditedSQL;
+  if (!text(sql) || !Array.isArray(fields) || new Set(fields).size !== fields.length
+    || !fields.every(field => text(field) && /^[A-Za-z_][\w/]*\.[A-Za-z_]\w*(?:\[\w+\])?$/.test(field))) return false;
+  const normalize = (value: string) => value.trim().replace(/\s+/g, ' ').replace(/ ?, ?/g, ',');
+  const prior = previous.query?.userEditedSQL;
+  const projection = /^select (\S+) from (\S+) (.+)$/i.exec(normalize(sql));
+  if (!projection || projection[1] !== fields.map(field => '${' + field + '}').join(',')
+    || projection[2] !== '${' + name + '}') return false;
+  if (fields.length === 5 && /^order by 1 asc,2 asc,3 asc limit 2000$/i.test(projection[3])) {
+    return prior === '' || (text(prior) && normalize(prior) === normalize(sql));
+  }
+  if (fields.length !== 2 || !same(previous.query?.fields, fields) || !text(prior)
+    || !/^order by 1 asc$/i.test(projection[3])) return false;
+  const existing = /^select (\S+) from (\S+) (?:where \$\{[A-Za-z_][\w/]*\.[A-Za-z_]\w*(?:\[\w+\])?\} = 1 )?order by 1 asc$/i.exec(normalize(prior));
+  return !!existing && existing[1] === projection[1] && existing[2] === projection[2];
+}
+
 function content(state: Row) {
   check(text(state.modelId) && !state.app, 'Choose a dashboard with a verified shared model.');
-  const { name, controls, settings, containers } = state;
+  const { name, description, controls, settings, containers } = state;
   const parsed = materializeDashboardSafeCopyDocumentContent({
-    name, controls, settings, containers, queryPresentations: comparableTiles(state.queryPresentations),
+    name, description, controls, settings, containers, queryPresentations: comparableTiles(state.queryPresentations),
   });
   for (const tile of Object.values(parsed.queryPresentations.data)) {
-    check((!tile.type || ['query', 'blank', 'linked'].includes(tile.type)) && !tile.isSql
+    const sql = editedSql(tile);
+    check((sql ? (!tile.type || tile.type === 'sql' || tile.type === 'query')
+      : (!tile.type || ['query', 'blank', 'linked'].includes(tile.type)) && !tile.isSql)
       && !tile.editingModelObjectName && !tile.editingModelObjectNameChange,
     'Workbook-local logic, uploads and non-portable tiles need separate review.');
-    if (tile.type === 'query' || tile.query) {
+    if (!sql && (tile.type === 'query' || tile.query)) {
       check(tile.type !== 'linked' && tile.type !== 'blank' && tile.query && Array.isArray(tile.query.fields)
         && tile.query.fields.length, 'A tile is missing its complete semantic query or uses an unsupported query shape.');
     }
@@ -119,7 +185,7 @@ function queryModels(state: Row, tiles: Record<string, Tile>, source?: Dashboard
 
 // The model readiness check proves shared dependencies separately. Only
 // detached, bounded content returned by the materializer is modified here.
-function bindContent(value: unknown, source: Bindings, target: Bindings, inQuery = false): void {
+function bindContent(value: unknown, source: Bindings, target: Bindings): void {
   if (typeof value === 'string') {
     check(source === target || !/(?:\/(?:dashboards?|workbooks?|documents?|embed|login)\/|\.omniapp\.co\b|[?&](?:nonce|signature)=|javascript:)/i.test(value),
       'Review dashboard navigation and embed links in the destination before updating.');
@@ -133,13 +199,16 @@ function bindContent(value: unknown, source: Bindings, target: Bindings, inQuery
       continue;
     }
     if (key === 'connectionId' || key === 'connection_id') {
-      check(inQuery && text(child) && child === source.connectionId && text(target.connectionId),
+      check(source.directQueries.has(value) && text(child) && child === source.connectionId && text(target.connectionId),
         'The query connection does not match the verified dashboard connection. Review its binding first.');
       value[key] = target.connectionId;
       continue;
     }
     if (child == null) continue;
     const field = key.replaceAll('_', '').toLowerCase();
+    if (field === 'usereditedsql') {
+      check(key === 'userEditedSQL' && source.directQueries.has(value), 'Unexpected SQL location. Review this tile in Omni.');
+    }
     if (modelKey.test(key)) {
       const workbook = field === 'workbookmodelid' || field === 'modelextensionid'
         || (field === 'modelid' && child !== source.modelId && child === source.workbookModelId);
@@ -150,7 +219,7 @@ function bindContent(value: unknown, source: Bindings, target: Bindings, inQuery
     } else {
       check(!/^(?:sql|rawsql|queryview|localfields|workbookfields|foreignmodelid|fileuploadid|branchid|connectionid|folderid|(?:dashboard|document|workbook)(?:id|identifier))$/.test(field),
         'Resolve workbook-local logic, uploads or document references before updating.');
-      bindContent(child, source, target, key === 'query');
+      bindContent(child, source, target);
     }
   }
 }
@@ -218,6 +287,11 @@ function validateReferences(layout: unknown, filters: Controls, tiles: Record<st
   const protectedRefs: string[] = [];
   walk(layout, row => {
     if (row.type === 'reference') check(text(row.referenceKey), 'A layout reference has no stable tile or control key.');
+    if (row.type === 'query') check(text(row.id) && Object.hasOwn(tiles, row.id), 'A query placement points to a missing tile.');
+    if (record(row.metadata) && row.metadata.attachedQueryKey != null) {
+      const key = row.metadata.attachedQueryKey;
+      check(text(key) && Object.hasOwn(tiles, key), 'An attached query points to a missing tile.');
+    }
     if ('instanceKey' in row) {
       check(text(row.instanceKey) && !instances.has(row.instanceKey), 'Layout instance keys must be unique.');
       instances.add(row.instanceKey);
@@ -245,6 +319,76 @@ function validateReferences(layout: unknown, filters: Controls, tiles: Record<st
   return protectedRefs.sort();
 }
 
+// A saved copy can have distinct placement IDs. Match a single flat group by
+// unique query references and one Markdown sibling, never by position or title.
+function alignSimpleLayout(incoming: Row[], current: Row[]) {
+  const group = (rows: Row[]) => rows.length === 1 && rows[0].type === 'grid'
+    && Array.isArray(rows[0].children) ? rows[0] : undefined;
+  const nextGrid = group(incoming), oldGrid = group(current);
+  if (!!nextGrid !== !!oldGrid) return;
+  const next = nextGrid ? nextGrid.children as unknown[] : incoming;
+  const old = oldGrid ? oldGrid.children as unknown[] : current;
+  if (!next.length || next.length !== old.length || !next.some(row => record(row) && row.type === 'markdown')) return;
+  const key = (row: Row) => row.type === 'markdown' ? 'markdown'
+    : row.type === 'reference' && row.referenceType !== 'control' && text(row.referenceKey)
+      ? JSON.stringify([row.referenceType, row.referenceKey]) : undefined;
+  const index = (rows: unknown[]) => {
+    const byKey = new Map<string, Row>();
+    for (const row of rows) {
+      if (!record(row) || !text(row.instanceKey)) return;
+      const stable = key(row);
+      if (!stable || byKey.has(stable)) return;
+      byKey.set(stable, row);
+    }
+    return byKey;
+  };
+  const after = index(next), before = index(old);
+  if (!after || !before || after.size < 2 || ![...after.keys()].every(id => before.has(id))) return;
+  const pairs: [Row, Row][] = [...after].map(([id, row]) => [row, before.get(id)!]);
+  if (nextGrid && oldGrid) pairs.push([nextGrid, oldGrid]);
+  const moved = pairs.filter(([row, previous]) => row.instanceKey !== previous.instanceKey);
+  if (!moved.length) return;
+  for (const [row, previous] of moved) {
+    check(text(row.instanceKey) && text(previous.instanceKey)
+      && !pairs.some(([other, original]) => other !== row && original.instanceKey === row.instanceKey),
+    'A layout placement changed its binding. Review the layout in Omni.');
+    row.instanceKey = previous.instanceKey;
+  }
+}
+
+// Native inline text has no tab identity. Merging its old and new placements
+// duplicates obsolete cards. Replace only when every occupied binding matches.
+function nativePlacements(layout: Row[], keys: string[]): string[] | undefined {
+  const occupied: string[] = [];
+  const queries = new Set<string>();
+  let inline = false;
+  function visit(node: unknown): boolean {
+    if (!record(node) || !text(node.instanceKey) || node.referenceKey != null) return false;
+    const attached = record(node.metadata) ? node.metadata.attachedQueryKey : undefined;
+    if (attached != null) {
+      if (!text(attached) || !keys.includes(attached)) return false;
+      occupied.push(JSON.stringify(['attached', node.instanceKey, attached]));
+    }
+    if (node.containerType === 'page') {
+      occupied.push(JSON.stringify(['page', node.instanceKey]));
+      return visit(node.container);
+    }
+    if (node.containerType === 'grid' || node.containerType === 'stack') {
+      return Array.isArray(node.children) && node.children.every(visit);
+    }
+    if (node.type === 'inline-text') {
+      inline = true;
+      return true;
+    }
+    if (node.type !== 'query' || !text(node.id) || !keys.includes(node.id)) return false;
+    occupied.push(JSON.stringify(['query', node.instanceKey, node.id, node.as]));
+    queries.add(node.id);
+    return true;
+  }
+  if (!layout.every(visit) || !inline || !keys.length || queries.size !== keys.length) return undefined;
+  return occupied.sort();
+}
+
 // A supplied layout is a full replacement. Merge siblings by stable instance
 // key, never by title or by array offset. A single unkeyed grid can still be
 // reconciled by its explicit queryPresentationKeys.
@@ -270,6 +414,10 @@ function mergeLayout(next: unknown, old: unknown, keep: Set<string>, removed: Se
   }));
   const before = index(old);
   const after = index(next);
+  if ([...before].some(([id, item]) => item.type === 'markdown' && !after.has(id))) {
+    check(![...after].some(([id, item]) => item.type === 'markdown' && !before.has(id)),
+      'Markdown placements cannot be paired safely. Review the layout mapping in Omni.');
+  }
   const retained = new Set<string>();
   for (const [id, item] of before) {
     if (after.has(id) || removed.has(String(item.referenceKey))) continue;
@@ -304,11 +452,14 @@ export function buildDashboardUpdateDiff(source: Row, target: Row, options: Opti
     check(!from.order.length || !to.order.length || from.order.some(k => to.data[k]),
       'No stable tile keys match. Confirm tile lineage before updating.');
     const sourceBindings = { modelId: source.modelId, workbookModelId: source.workbookModelId, connectionId: options.sourceConnectionId,
+      directQueries: new Set<unknown>(Object.values(from.data).map(tile => tile.query)),
       queryModels: queryModels(source, from.data, options.sourceQueries, options.targetQueries) };
     const targetBindings = { modelId: target.modelId, workbookModelId: target.workbookModelId, connectionId: options.targetConnectionId,
+      directQueries: new Set<unknown>(Object.values(to.data).map(tile => tile.query)),
       queryModels: queryModels(target, to.data, options.targetQueries, options.targetQueries) };
     check(!diff.removed.some(key => options.targetQueries?.[key]), 'Removing a query-local model requires separate review in Omni.');
-    bindContent([from.data, incoming.controls, incoming.settings, incoming.containers], sourceBindings, targetBindings);
+    bindContent([from.data, incoming.controls, incoming.settings, incoming.containers,
+      options.includeDescription ? incoming.description : undefined], sourceBindings, targetBindings);
     bindContent([to.data, current.controls, current.settings, current.containers], targetBindings, targetBindings);
     const unmatchedNames = new Set([...diff.retained, ...diff.removed].map(key => to.data[key].name?.trim().toLowerCase()));
     const changed: [string, Tile | null][] = [];
@@ -317,6 +468,14 @@ export function buildDashboardUpdateDiff(source: Row, target: Row, options: Opti
       const old = to.data[key];
       const nextTopic = topic(next);
       if (same(old, next)) continue;
+      if (editedSql(next) || (old && editedSql(old))) {
+        const existingSql = old && editedSql(old) && old.isSql === next.isSql
+          && (old.isSql === true || (old.isSql == null && old.type === 'sql'));
+        check(old && editedSql(next) && (existingSql || isParsedProjection(old, next))
+          && text(options.sourceConnectionId) && text(options.targetConnectionId),
+          `Tile ${key} needs a matching saved SQL tile or supported topic projection on both verified connections. Review it in Omni.`);
+        (diff.sqlKeys ??= []).push(key);
+      }
       // V2 replaces a whole presentation by key. Even a title edit would
       // resend the published query ID into a draft with its own model.
       check(!options.sourceQueries?.[key] && !options.targetQueries?.[key],
@@ -324,6 +483,8 @@ export function buildDashboardUpdateDiff(source: Row, target: Row, options: Opti
       if (old) {
         check((old.type ?? 'query') === (next.type ?? 'query') && topic(old) === nextTopic && (!old.query || next.query),
           `Tile ${key} changes type or topic. Confirm the mapping before updating.`);
+        check(same(bindingPaths(old.query), bindingPaths(next.query)),
+          `Tile ${key} changes its model or connection binding. Review it in Omni before updating.`);
         diff.changed.push(key);
       } else {
         check(!next.name || !unmatchedNames.has(next.name.trim().toLowerCase()),
@@ -340,12 +501,17 @@ export function buildDashboardUpdateDiff(source: Row, target: Row, options: Opti
     for (const key of remove) delete tiles[key];
     const patch: DocumentV2Patch = {};
     const expected = structuredClone(target);
+    if (options.includeDescription && incoming.description !== undefined && incoming.description !== current.description) {
+      patch.description = expected.description = incoming.description;
+      diff.sections.push(incoming.description?.trim() ? 'Description' : 'Clear description');
+    }
     const sourceControls = controls(incoming.controls);
     const targetControls = controls(current.controls);
     const merged = mergeControls(sourceControls, targetControls, patch, diff);
     if (patch.controls) expected.controls = merged;
     const settings: Row = {};
     for (const [key, value] of Object.entries(incoming.settings ?? {})) {
+      if (destinationThemeKeys.has(key)) continue;
       const old = current.settings?.[key];
       const next = record(value) && record(old) ? { ...old, ...value } : value;
       if (same(old, next)) continue;
@@ -360,10 +526,22 @@ export function buildDashboardUpdateDiff(source: Row, target: Row, options: Opti
     }
     validateReferences(incoming.containers, sourceControls, from.data);
     const protectedRefs = validateReferences(current.containers, targetControls, to.data, keep);
-    const layout = mergeLayout(incoming.containers, current.containers, keep, remove);
+    const native = !diff.added.length && !diff.removed.length && !diff.retained.length
+      && !sourceControls.order.length && !targetControls.order.length
+      ? nativePlacements(incoming.containers, from.order) : undefined;
+    const replace = native && same(native, nativePlacements(current.containers, to.order));
+    if (!replace && !same(incoming.containers, current.containers)) {
+      walk([incoming.containers, current.containers], row => {
+        check(row.type !== 'inline-text',
+          'Inline cards require matching query placements and no controls. Confirm the layout in Omni before replacing them.');
+      });
+    }
+    if (!replace) alignSimpleLayout(incoming.containers, current.containers);
+    const layout = replace ? incoming.containers : mergeLayout(incoming.containers, current.containers, keep, remove);
     check(same(protectedRefs, validateReferences(layout, merged, tiles, keep)),
       'The update would lose a production-only placement or filter binding. Review the layout first.');
     if (!same(layout, current.containers)) {
+      if (replace) diff.warnings.push('The source layout replaces the destination layout, including its inline text cards. Review the source before preparing the draft.');
       expected.containers = patch.containers = layout;
       diff.sections.push('Layout');
     }
@@ -391,6 +569,8 @@ export function buildDashboardUpdateDiff(source: Row, target: Row, options: Opti
     };
     if (Object.keys(patch).length) patches.push(patch);
     if (diff.changed.length || diff.removed.length) diff.warnings.push('Changed tiles can receive new internal IDs. Check direct links and navigation.');
+    if (diff.sqlKeys?.length) diff.warnings.push('Review the saved SQL for tiles ' + diff.sqlKeys.join(', ')
+      + ' in Omni. Confirm it is read-only and appropriate for the destination connection. OmniKit does not execute it.');
     if (patches.length) diff.warnings.push('Verify existing filter parameters and restricted viewer behavior in the embedding application.');
     return { patches, expected, diff };
   } catch (error) {

@@ -69,7 +69,7 @@ export function authoredSnapshot(snapshot: OmniModelYamlResponse): OmniModelYaml
   return snapshot;
 }
 
-function localValue(text: string): unknown {
+export function parseDashboardPackageYaml(text: string): unknown {
   if (typeof text !== 'string' || Buffer.byteLength(text) > 2_000_000) throw new Error('Local YAML exceeds the bounded package scope.');
   const document = parseDocument(text, { strict: true, uniqueKeys: true, prettyErrors: false, intAsBigInt: true });
   if (document.errors.length || document.warnings.length) throw new Error('Local YAML is not safely readable.');
@@ -108,7 +108,7 @@ function tileScopes(pkg: DashboardPackage, issues: DashboardPackageIssue[]) {
     let blocked = false;
     for (const layer of layers) for (const [fileName, text] of Object.entries(layer.files).sort(([a], [b]) => a.localeCompare(b))) {
       try {
-        const value = localValue(text);
+        const value = parseDashboardPackageYaml(text);
         if (emptyLocal(value)) continue;
         if (!fileName.endsWith('.view') || !record(value)) {
           issues.push({ code: 'LOCAL_DEPENDENCY_SCOPE_UNSUPPORTED', reference: reference + '/' + fileName,
@@ -118,7 +118,7 @@ function tileScopes(pkg: DashboardPackage, issues: DashboardPackageIssue[]) {
         // This composition is dependency evidence only. Native local restoration
         // retains each original model and its authored bytes independently.
         const before = localFiles[fileName];
-        localFiles[fileName] = before === undefined ? text : isDeepStrictEqual(localValue(before), value) ? before
+        localFiles[fileName] = before === undefined ? text : isDeepStrictEqual(parseDashboardPackageYaml(before), value) ? before
           : previewDashboardRepairYaml(before, text).yaml;
       } catch {
         issues.push({ code: 'LOCAL_LAYER_CONFLICT', reference: reference + '/' + fileName,

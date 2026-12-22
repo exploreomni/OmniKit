@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { buildDashboardUpdateDiff, dashboardUpdateFingerprint, dashboardUpdateIntermediates,
+import { bindDraftPatch, buildDashboardUpdateDiff, dashboardUpdateFingerprint, dashboardUpdateIntermediates,
   type DashboardQueryBindings } from '../server/services/dashboardUpdateDiff';
 import type { DocumentV2Patch } from '../server/services/documentsV2';
 
@@ -82,6 +82,28 @@ test('edits retarget only known model references, preserve production metadata a
     Object.assign(before, structuredClone(target));
   }
   assert.match(JSON.stringify(source.queryPresentations.data['2'].query), /source-shared/);
+});
+
+test('a replacement cannot discard or switch an existing query binding', () => {
+  const target = dashboard('target');
+  for (const change of [{ workbookModelId: null }, { modelId: 'source-local' }, { nested: { modelId: 'source-shared' } }]) {
+    const source = dashboard('source');
+    Object.assign(source.queryPresentations.data['1'].query as Row, change);
+    const result = plan(source, target);
+    assert.match(result.diff.blockers.join(' '), /binding/);
+    assert.deepEqual(result.patches, []);
+  }
+});
+
+test('a source theme never replaces destination settings when other fields change', () => {
+  const source = dashboard('source');
+  const target = dashboard('target');
+  source.settings = { customThemeId: 'source-theme', crossfilterEnabled: true };
+  target.settings = { customThemeId: 'destination-theme' };
+  const result = plan(source, target);
+  assert.deepEqual(result.diff.blockers, []);
+  assert.deepEqual(result.patches, [{ settings: { crossfilterEnabled: true } }]);
+  assert.deepEqual(result.expected.settings, { customThemeId: 'destination-theme', crossfilterEnabled: true });
 });
 
 test('query connection references require exact independently verified bindings on both sides', () => {
@@ -321,6 +343,12 @@ test('large edits chunk changed records only and apply the final order and layou
   assert.deepEqual(result.diff.blockers, []);
   assert.equal(result.patches.length, 3);
   const [first, second, last] = result.patches;
+  const named = bindDraftPatch({ ...second, controls: { label: target.workbookModelId } }, target.workbookModelId, 'draft-workbook');
+  const next = (named.queryPresentations as { data: Record<string, Row> }).data['50'].query as Row;
+  assert.equal(next.workbookModelId, 'draft-workbook');
+  assert.equal(next.modelId, target.modelId);
+  assert.deepEqual(named.controls, { label: target.workbookModelId });
+  assert.doesNotMatch(JSON.stringify(second), /draft-workbook/);
   assert.deepEqual(Object.keys(first), ['queryPresentations']);
   assert.equal(Object.keys((first.queryPresentations as { data: Row }).data).length, 48);
   assert.deepEqual((first.queryPresentations as { order: string[] }).order, source.queryPresentations.order.slice(0, 49));
@@ -349,4 +377,186 @@ test('draft fingerprints ignore transport metadata and managed IDs but detect co
   }
   tile.visConfig = { type: 'table', style: 'changed' };
   assert.notEqual(dashboardUpdateFingerprint(draft), hash);
+});
+
+function projectionPair() {
+  const topic = 'example_monthly';
+  const fields = ['calendar.period[month]', 'region.county', 'orders.status', 'orders.units', 'orders.amount'];
+  const sql = 'SELECT\n  ' + fields.map(name => '${' + name + '}').join(',\n  ')
+    + '\nFROM ${' + topic + '}\nORDER BY 1 ASC, 2 ASC, 3 ASC\nLIMIT 2000';
+  const build = (side: string) => {
+    const state = dashboard(side, ['2', '3']);
+    for (const [key, tile] of Object.entries(state.queryPresentations.data)) {
+      delete tile.model_extension_id;
+      delete tile.miniUuid;
+      Object.assign(tile, { name: side + ' tile ' + key, type: 'query', isSql: false, topicName: topic, query: {
+        connectionId: side + '-connection', join_paths_from_topic_name: topic, fields: [...fields],
+        userEditedSQL: side === 'target' && key === '2' ? '' : sql,
+      } });
+    }
+    return state;
+  };
+  return { source: build('source'), target: build('target'), sql,
+    options: { removeKeys: [], sourceConnectionId: 'source-connection', targetConnectionId: 'target-connection' } };
+}
+
+test('empty to parsed five-field projection stays topic-bound and both edited tabs require SQL approval', () => {
+  const { source, target, sql, options } = projectionPair();
+  const result = buildDashboardUpdateDiff(source, target, options);
+  assert.deepEqual(result.diff.blockers, []);
+  assert.deepEqual(result.diff.changed, ['2', '3']);
+  assert.deepEqual(result.diff.sqlKeys, ['2', '3']);
+  assert.doesNotMatch(JSON.stringify(result.diff), /SELECT|ORDER BY/);
+  const merged = apply(target, result.patches);
+  for (const key of ['2', '3']) {
+    const tile = merged.queryPresentations.data[key];
+    const query = tile.query as Row;
+    assert.equal(tile.isSql, false);
+    assert.equal(query.connectionId, 'target-connection');
+    assert.equal(query.userEditedSQL, sql);
+    assert.equal(query.join_paths_from_topic_name, tile.topicName);
+    assert.ok(!('model_extension_id' in tile) && !('model_extension_id' in query));
+  }
+  assert.deepEqual(buildDashboardUpdateDiff(source, merged, options).patches, []);
+});
+
+test('projection exception refuses raw SQL, missing topic evidence and changes outside the approved shape', () => {
+  const changes: Array<(tile: Row, q: Row, sql: string) => void> = [
+    tile => { tile.isSql = true; },
+    tile => { delete tile.isSql; },
+    tile => { tile.type = 'sql'; },
+    tile => { tile.topicName = 'different'; },
+    (_, q) => { delete q.join_paths_from_topic_name; },
+    (_, q) => { q.join_paths_from_topic_name = 'different'; },
+    (_, q) => { q.fields = (q.fields as string[]).slice(1); },
+    (_, q) => { q.fields = (q.fields as string[]).reverse(); },
+    (_, q) => { q.connectionId = 'foreign'; },
+    (_, q) => { q.model_extension_id = 'foreign'; },
+    ...['SELECT * FROM warehouse', 'SELECT 1', 'SELECT 1; DELETE FROM foo'].map(value =>
+      (_: Row, q: Row) => { q.userEditedSQL = value; }),
+    ...[['region.county', 'other.county'], ['example_monthly', 'other_topic'],
+      ['${orders.units}', '1 AS units'], ['ORDER BY', 'WHERE 1=1 ORDER BY'], ['3 ASC', '3 DESC'],
+      ['2000', '2001'], ['LIMIT', '-- extra\nLIMIT'], ['2000', '2000 UNION SELECT 1']].map(([from, to]) =>
+      (_: Row, q: Row, sql: string) => { q.userEditedSQL = sql.replace(from, to); }),
+  ];
+  for (const edit of changes) {
+    const { source, target, sql, options } = projectionPair();
+    const tile = source.queryPresentations.data['2'];
+    edit(tile, tile.query as Row, sql);
+    const result = buildDashboardUpdateDiff(source, target, options);
+    assert.ok(result.diff.blockers.length, String(edit));
+    assert.deepEqual(result.patches, []);
+  }
+  for (const edit of [{ isSql: true }, { topicName: null }, { isSql: undefined }]) {
+    const { source, target, options } = projectionPair();
+    Object.assign(target.queryPresentations.data['2'], edit);
+    assert.ok(buildDashboardUpdateDiff(source, target, options).diff.blockers.length);
+  }
+});
+
+test('an existing parsed tab stays bound to the same two fields and topic when removing a filter', () => {
+  const { source, target, options } = projectionPair();
+  const sql = 'SELECT ${calendar.period[month]}, ${orders.units} FROM ${example_monthly} ORDER BY 1 ASC';
+  for (const state of [source, target]) {
+    const query = state.queryPresentations.data['3'].query as Row;
+    query.fields = ['calendar.period[month]', 'orders.units'];
+    query.userEditedSQL = state === source ? sql : sql.replace('ORDER BY', 'WHERE ${orders.active} = 1 ORDER BY');
+  }
+  const result = buildDashboardUpdateDiff(source, target, options);
+  assert.deepEqual(result.diff.blockers, []);
+  assert.deepEqual(result.diff.sqlKeys, ['2', '3']);
+  for (const edit of [{ userEditedSQL: 'SELECT * FROM other' }, { join_paths_from_topic_name: 'different' },
+    { userEditedSQL: sql + ' LIMIT 30' }, { fields: ['calendar.period[month]', 'orders.amount'] }]) {
+    const invalid = structuredClone(source);
+    Object.assign(invalid.queryPresentations.data['3'].query as Row, edit);
+    const rejected = buildDashboardUpdateDiff(invalid, target, options);
+    assert.ok(rejected.diff.blockers.length);
+    assert.deepEqual(rejected.patches, []);
+  }
+  source.queryPresentations.data['3'].isSql = true;
+  assert.ok(buildDashboardUpdateDiff(source, target, options).diff.blockers.length);
+});
+
+test('existing raw SQL tiles require review and cannot become semantic tabs', () => {
+  const { source, target, options } = projectionPair();
+  for (const state of [source, target]) {
+    const tile = state.queryPresentations.data['3'];
+    tile.isSql = true;
+    (tile.query as Row).userEditedSQL = state === source ? 'SELECT 2' : 'SELECT 1';
+  }
+  const result = buildDashboardUpdateDiff(source, target, options);
+  assert.deepEqual(result.diff.blockers, []);
+  assert.deepEqual(result.diff.sqlKeys, ['2', '3']);
+  source.queryPresentations.data['3'].isSql = false;
+  assert.ok(buildDashboardUpdateDiff(source, target, options).diff.blockers.length);
+});
+
+function inlineLayout(side: string, count: number, tab = '1', placement = 'query-slot'): Row[] {
+  const cards = Array.from({ length: count }, (_, i) => ({
+    instanceKey: side + '-group-' + i, containerType: 'stack', children: [
+      { type: 'inline-text', instanceKey: side + '-text-' + i, content: '## ' + side + i },
+    ],
+  }));
+  return [{ containerType: 'stack', instanceKey: 'header', children: [] },
+    { containerType: 'page', instanceKey: 'page', container: {
+      containerType: 'grid', instanceKey: 'grid', children: [
+        ...cards, { containerType: 'stack', instanceKey: 'section', metadata: { attachedQueryKey: tab },
+          children: [{ type: 'query', instanceKey: placement, id: tab, as: 'chart' }] },
+      ],
+    } }];
+}
+
+test('native layout adopts the reviewed source text once for identical occupied query placements', () => {
+  for (const count of [2, 4]) {
+    const source = dashboard('source'), target = dashboard('target');
+    source.containers = inlineLayout('new', count);
+    target.containers = inlineLayout('old', 2);
+    target.settings = { customThemeId: 'keep-this-theme' };
+    const result = plan(source, target);
+    assert.deepEqual(result.diff.blockers, []);
+    assert.match(result.diff.warnings.join(' '), /replaces.*inline text/);
+    assert.deepEqual(result.patches, [{ containers: source.containers }]);
+    const updated = apply(target, result.patches);
+    assert.deepEqual(updated.containers, source.containers);
+    assert.deepEqual(updated.settings, target.settings);
+    assert.deepEqual(updated.queryPresentations, target.queryPresentations);
+    assert.deepEqual(plan(source, updated).patches, []);
+  }
+});
+
+test('automatic native layout adoption requires identical query keys, occupied IDs and no destination-only controls', () => {
+  const source = dashboard('source');
+  source.containers = inlineLayout('new', 4);
+  for (const layout of [inlineLayout('old', 2, '2'), inlineLayout('old', 2, '1', 'different')]) {
+    const target = dashboard('target');
+    target.containers = layout;
+    const result = plan(source, target);
+    assert.ok(result.diff.blockers.length);
+    assert.deepEqual(result.patches, []);
+  }
+  for (const keys of [['1'], ['1', '2']]) {
+    const target = dashboard('target', keys);
+    target.containers = inlineLayout('old', 2);
+    if (keys.length === 1) target.controls = { data: { keep: { name: 'Keep' } }, order: ['keep'] };
+    const result = plan(source, target);
+    assert.doesNotMatch(result.diff.warnings.join(' '), /replaces.*inline text/);
+    assert.ok(result.diff.blockers.length);
+    assert.deepEqual(result.patches, []);
+    assert.notDeepEqual(result.expected.containers, source.containers);
+  }
+});
+
+test('malformed source layout cannot fall back to merging obsolete cards', () => {
+  for (const field of ['id', 'attachedQueryKey', 'type']) {
+    const source = dashboard('source'), target = dashboard('target');
+    source.containers = inlineLayout('new', 4);
+    target.containers = inlineLayout('old', 2);
+    const grid = source.containers[1].container as Row;
+    const section = (grid.children as Row[]).at(-1)!;
+    if (field === 'attachedQueryKey') (section.metadata as Row).attachedQueryKey = '2';
+    else (section.children as Row[])[0][field] = '2';
+    const result = plan(source, target);
+    assert.ok(result.diff.blockers.length);
+    assert.deepEqual(result.patches, []);
+  }
 });

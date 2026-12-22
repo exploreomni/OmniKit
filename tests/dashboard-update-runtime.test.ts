@@ -18,6 +18,20 @@ const sourceStable = 'b56e1f78-eec9-40d0-9c3a-52ddf8d56872';
 const route = '/api/v2/documents/customer-facing/draft';
 let draftRevision = 0;
 let draftParent: string, stable: string | undefined, outdated: boolean;
+let draftBranch: unknown, targetHasApp: boolean | undefined;
+type Files = Record<string, string>;
+const extraFile = 'example.warehouse/stock.view';
+const columnView = [
+  'catalog: example', 'schema: warehouse', 'table_name: stock',
+  'dimensions:', '  item_id:', '    sql: \'"ITEM_ID"\'', '    primary_key: true', '    format: ID',
+  'measures:', '  count:', '    aggregate_type: count',
+].join('\n');
+let shared: { dev: Files; prod: Files; authoredDev: Files; authoredProd: Files; oldVersion?: boolean } | undefined;
+let ownerSource: 'folder' | 'direct' | undefined;
+const theme = (id: string, color = 'blue') => ({
+  customThemeId: id, customTheme: { id, name: 'Dashboard theme', styles: { color } },
+});
+let targetTheme: ReturnType<typeof theme> | null;
 const input = { sourceInstanceId: 'dev', sourceIdentifier: 'development', sourceConnectionId: 'dev-connection',
   targetInstanceId: 'prod', targetIdentifier: 'https://prod.example.invalid/dashboards/customer-facing', removeKeys: [] };
 const dashboard = (side: string, chart: string) => ({
@@ -58,6 +72,11 @@ beforeEach(() => {
   }
   draftRevision = 0;
   draftParent = 'customer-facing';
+  draftBranch = null;
+  targetHasApp = false;
+  shared = undefined;
+  ownerSource = undefined;
+  targetTheme = null;
   stable = uuid;
   outdated = false;
   access = 'VIEWER';
@@ -74,6 +93,7 @@ beforeEach(() => {
     pagination: { complete: true, returnedRecords: 2 },
     records: ['dev', 'prod'].map(side => ({ identifier: side === 'dev' ? 'development' : 'customer-facing',
       name: side + ' title', owner: { id: metadata }, scope: 'restricted', hasDashboard: true,
+      hasApp: side === 'prod' ? targetHasApp : false,
       url: 'https://' + side + '.example.invalid/dashboards/' + (side === 'prod' ? reportedSlug : 'development'),
       connectionId: side + '-connection', folderPath: '/Reports' })),
   }));
@@ -81,9 +101,21 @@ beforeEach(() => {
     const side = modelId.split('-')[0];
     return [{ id: modelId, kind: modelKind, connectionId: side + '-connection', baseModelId: side + '-model' }];
   });
-  mock.method(proto, 'getModelYaml', async () => ({ raw: { files: {} }, files: {} }));
+  mock.method(proto, 'getModelYaml', async (id: string, options: { mode: string; branchId?: string }) => {
+    if (!shared || !['dev-model', 'prod-model'].includes(id)) return { raw: { files: {} }, files: {} };
+    assert.equal(options.branchId, undefined);
+    const extension = options.mode === 'extension';
+    const files = id === 'dev-model' ? (extension ? shared.authoredDev : shared.dev)
+      : extension ? shared.authoredProd : shared.prod;
+    const checksums = Object.fromEntries(Object.keys(files).map(key => [key, 'checksum']));
+    const viewNames = Object.fromEntries(Object.keys(files).map(key => [key, key === extraFile ? 'example_warehouse__stock' : '']));
+    const version = shared.oldVersion && extension ? 1 : 2;
+    return { raw: { files, checksums, viewNames, version }, files, checksums };
+  });
   mock.method(proto, 'listDocumentAccessInventory', async () => ({
-    pagination: { complete: true }, principals: [{ id: 'group', type: 'userGroup', role: access, accessSource: 'folder' }],
+    pagination: { complete: true }, principals: ownerSource
+      ? [{ id: 'owner', type: 'user', role: 'OWNER', isOwner: true, accessSource: ownerSource, accessBoost: false }]
+      : [{ id: 'group', type: 'userGroup', role: access, accessSource: 'folder' }],
   }));
   mock.method(proto, 'listConnections', async () => ['dev', 'prod'].map(side => ({ id: side + '-connection', dialect: 'snowflake' })));
   mock.method(proto, 'exportDocument', async (slug: string) => {
@@ -92,7 +124,8 @@ beforeEach(() => {
     return { exportVersion: '0.1', document: { name: side + ' title', identifier: slug,
       stableDocumentId: side === 'dev' ? sourceStable : stable, workbookId: version, documentId: changeIdentity ? 'another' : version },
       workbookModel: { id: version, baseModelId: side + '-model', connectionId: side + '-connection' }, queryModels: {},
-      dashboard: { queryPresentationCollection: { queryPresentationCollectionMemberships: [
+      dashboard: { dashboardCustomTheme: side === 'dev' ? theme('source-theme') : targetTheme,
+        queryPresentationCollection: { queryPresentationCollectionMemberships: [
         { queryPresentation: { miniUuid: 'example', query: { queryJson: { fields: ['orders.count'] } } } },
       ] } } };
   });
@@ -104,7 +137,7 @@ beforeEach(() => {
       if (path === '/api/v2/documents/customer-facing') return Response.json(prod);
       if (path === '/api/v1/documents/customer-facing/drafts') return Response.json(draft ? [{
         identifier: 'pending', publishedIdentifier: draftParent, status: 'active', draftOutOfDate: outdated,
-        workbookModelId: draft.workbookModelId, branch: null, orgBranch: null,
+        workbookModelId: draft.workbookModelId, branch: draftBranch, orgBranch: null,
       }] : []);
       if (path === route + '/pending') {
         if (!draft) throw new OmniClientError(404, path, 'Missing');
@@ -145,6 +178,67 @@ afterEach(() => {
 
 const stage = (id: string, status = 200) => request('prepare', { id, confirmDraft: true, approvedRemovals: [] }, status);
 const publish = (id: string, status = 200) => request('publish', { id, draftIdentifier: 'pending', confirmExclusiveEditing: true }, status);
+
+function generatedViewPair() {
+  const common = { model: 'label: Example', relationships: '[]', 'orders.topic': 'base_view: orders' };
+  return { dev: { ...common }, prod: { ...common, [extraFile]: columnView },
+    authoredDev: { ...common }, authoredProd: { ...common } };
+}
+
+test('an inherited owner and unused generated view survive a verified release, while access drift blocks preparation', async () => {
+  shared = generatedViewPair();
+  ownerSource = 'folder';
+  const first = await request('preview', input);
+  assert.deepEqual(first.diff.blockers, []);
+  ownerSource = 'direct';
+  await stage(first.id, 409);
+  assert.deepEqual(calls, []);
+  ownerSource = 'folder';
+  const { id } = await request('preview', input);
+  assert.equal((await stage(id)).status, 'draft');
+  assert.equal((await publish(id)).status, 'verified');
+});
+
+test('extension evidence is rechecked even when the combined model has not changed', async () => {
+  shared = generatedViewPair();
+  const { id } = await request('preview', input);
+  shared.authoredProd.model = 'label: Changed';
+  await stage(id, 409);
+  assert.deepEqual(calls, []);
+  shared = generatedViewPair();
+  const next = await request('preview', input);
+  assert.equal((await stage(next.id)).status, 'draft');
+  shared.authoredProd.model = 'label: Changed';
+  await publish(next.id, 409);
+  assert.equal((await request('verify', { id: next.id })).status, 'unverified');
+  assert.deepEqual(calls, ['PATCH ' + route]);
+});
+
+test('extra views cannot conceal overlays, grants, computed fields, incomplete snapshots or dependencies', async () => {
+  const changes: Array<(models: NonNullable<typeof shared>) => void> = [
+    m => { m.authoredProd[extraFile] = columnView; },
+    m => { m.authoredProd = { model: '{}' }; },
+    m => { m.authoredProd.model = 'label: Different'; },
+    m => { m.oldVersion = true; },
+    m => { m.prod[extraFile] += '\nrequired_access_grants: [internal]'; },
+    m => { m.prod[extraFile] = columnView.replace('"ITEM_ID"', '1 + 2'); },
+    m => { m.prod[extraFile] = columnView.replace('table_name: stock', 'table_name: another'); },
+    m => { m.prod[extraFile] = columnView.replace('aggregate_type: count', 'aggregate_type: sum'); },
+    m => { m.dev.relationships = m.prod.relationships = '- join_from_view: example_warehouse__stock'; },
+    m => { m.dev.model = m.prod.model = 'sql: SELECT * FROM warehouse.stock'; },
+  ];
+  for (const change of changes) {
+    shared = generatedViewPair();
+    change(shared);
+    const preview = await request('preview', input);
+    assert.match(preview.diff.blockers.join(' '), /Extra destination views/);
+    await stage(preview.id, 409);
+  }
+  shared = generatedViewPair();
+  dev.queryPresentations.data['1'].query.fields = ['example_warehouse__stock.item_id'];
+  assert.match((await request('preview', input)).diff.blockers.join(' '), /Extra destination views/);
+  assert.deepEqual(calls, []);
+});
 
 test('two releases, unchanged repeat and a reviewed restore keep the original dashboard URL, UUID and model', async () => {
   let last = '';
@@ -198,9 +292,49 @@ test('wrong host, signed URL, self-target, tampered input, stale approval and a 
   assert.deepEqual(calls, []);
 });
 
+test('App-backed and unclassified documents are excluded from targets and cannot be promoted', async () => {
+  for (targetHasApp of [true, undefined]) {
+    const candidates = await request('targets', { instanceId: 'prod' });
+    assert.deepEqual(candidates.map((row: { identifier: string }) => row.identifier), ['development']);
+    assert.match((await request('preview', input, 409)).error, /App/);
+  }
+  targetHasApp = false;
+  Object.assign(dev, { app: { url: '/app' } });
+  assert.match((await request('preview', input, 409)).error, /App/);
+  assert.deepEqual(calls, []);
+});
+
+test('the destination custom theme is pinned through review, draft and publication', async () => {
+  targetTheme = theme('destination-theme');
+  const review = await request('preview', input);
+  assert.doesNotMatch(JSON.stringify(review), /source-theme|destination-theme/);
+  targetTheme = theme('other-theme');
+  await stage(review.id, 409);
+  assert.deepEqual(calls, []);
+  targetTheme = theme('destination-theme');
+  const { id } = await request('preview', input);
+  assert.equal((await stage(id)).status, 'draft');
+  targetTheme = theme('destination-theme', 'red');
+  await publish(id, 409);
+  assert.deepEqual(calls, ['PATCH ' + route]);
+  prod = draft!;
+  draft = undefined;
+  assert.equal((await request('verify', { id })).status, 'unverified');
+  targetTheme = theme('destination-theme');
+  assert.equal((await request('verify', { id })).status, 'verified');
+});
+
 test('draft conflict and foreign edits stop publication and never import or delete', async () => {
+  const beforeConflict = await request('preview', input);
   draft = dashboard('prod', 'existing');
-  assert.equal((await stage((await request('preview', input)).id)).status, 'conflict');
+  draftBranch = false;
+  await request('preview', input, 409);
+  draftBranch = null;
+  const blocked = await request('preview', input);
+  assert.match(blocked.diff.blockers.join(' '), /main draft/);
+  await stage(blocked.id, 409);
+  assert.equal((await stage(beforeConflict.id)).status, 'conflict');
+  assert.deepEqual(calls, []);
   assert.deepEqual(draft, dashboard('prod', 'existing'));
   draft = undefined;
   const { id } = await request('preview', input);
@@ -306,4 +440,32 @@ test('matching content alone cannot confirm another workbook or a remapped URL',
   prod = draft!;
   stable = 'bdd42b1f-2ea8-4969-aa8b-ba868ee32f89';
   assert.equal((await request('verify', { id })).status, 'unverified');
+});
+
+test('parsed SQL promotion requires exact approval for the reviewed keys before any draft write', async () => {
+  const topicName = 'monthly';
+  const fields = ['calendar.month', 'calendar.year', 'region.name', 'orders.count', 'orders.units'];
+  const sql = 'SELECT ' + fields.map(field => '${' + field + '}').join(', ')
+    + ' FROM ${monthly} ORDER BY 1 ASC, 2 ASC, 3 ASC LIMIT 2000';
+  for (const state of [dev, prod]) {
+    const data = Object.fromEntries(['2', '3'].map(key => [key, {
+      type: 'query', topicName, isSql: false, name: state.name + key,
+      query: { fields, join_paths_from_topic_name: topicName, userEditedSQL: state === prod && key === '2' ? '' : sql },
+    }]));
+    Object.assign(state.queryPresentations, { data, order: ['2', '3'] });
+    state.containers[0].queryPresentationKeys = ['2', '3'];
+  }
+  for (const approvedSqlKeys of [undefined, ['2'], ['2', '2'], ['2', '3', '4']]) {
+    const preview = await request('preview', input);
+    assert.deepEqual(preview.diff.sqlKeys, ['2', '3']);
+    assert.doesNotMatch(JSON.stringify(preview), /SELECT|ORDER BY/);
+    const failure = await request('prepare', { id: preview.id, confirmDraft: true, approvedRemovals: [], approvedSqlKeys }, 409);
+    assert.match(failure.error, /approve exactly/);
+  }
+  assert.deepEqual(calls, []);
+  const { id } = await request('preview', input);
+  const receipt = await request('prepare', { id, confirmDraft: true, approvedRemovals: [], approvedSqlKeys: ['2', '3'] });
+  assert.equal(receipt.status, 'draft');
+  assert.equal((await publish(id)).status, 'verified');
+  assert.deepEqual(calls, ['PATCH ' + route, 'POST ' + route + '/publish']);
 });
