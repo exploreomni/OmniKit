@@ -118,6 +118,201 @@ test('App previews invalidate on source or destination scope change and block un
   assert.equal(state.writes.length, 0);
 });
 
+function datasetScenario(shape: 'minimal' | 'withDefaults' = 'minimal') {
+  const app = { html: '<html>Dataset example</html>', settings: { allowDownloads: true, safeDomains: [] } };
+  const tabs = {
+    order: ['7', '9', '2'],
+    data: {
+      '7': { type: 'query', name: 'Total', query: { fields: ['catalog_items.count'] } },
+      '9': {
+        type: 'dataset', name: 'Items', topicName: 'items', editingModelObjectName: 'items',
+        editingModelObjectNameChange: null, isSql: false, sourceQueryPresentationKey: null,
+        ...(shape === 'withDefaults' && {
+          aiConfig: {}, automaticVis: true, description: 'Item list', filterOrder: [], prefersChart: false,
+          resultConfig: { showDescriptions: false }, subTitle: null, visConfig: { fields: [], version: 1 },
+        }),
+        query: {
+          table: 'catalog_items', fields: [], filters: {}, controls: [],
+          ...(shape === 'withDefaults' && {
+            userEditedSQL: '', dbtMode: false, rewriteSql: true, default_group_by: true,
+            dimensionIndex: 0, column_limit: 50, limit: 1000, version: 9, row_totals: {}, column_totals: {},
+            custom_summary_types: {}, join_via_map: {}, sorts: [], calculations: [], pivots: [], fill_fields: [],
+          }),
+        },
+      },
+      '2': { type: 'linked', name: 'Linked', sourceQueryPresentationKey: '7' },
+    },
+  };
+  const sourceTabs = structuredClone(tabs), publishedTabs = structuredClone(tabs);
+  const dataset = sourceTabs.data['9'];
+  Object.assign(dataset, { modelId: sourceModel });
+  Object.assign(dataset.query, { modelId: workbook });
+  function model(id: string, connectionId: string) {
+    const files: Record<string, string> = {
+      'Group/items.topic': 'label: Items\nbase_view: catalog_items\n',
+      'Group/other.topic': 'label: Items\nbase_view: catalog_items\n',
+      'items.view': 'dimensions:\n  item_id: {type: number}\n',
+    };
+    return {
+      metadata: { id, connectionId, modelKind: 'SHARED', deletedAt: null },
+      files, viewNames: { 'items.view': 'catalog_items' } as Record<string, string>,
+      checksums: Object.fromEntries(Object.keys(files).map(file => [file, 'revision-1'])),
+    };
+  }
+  const source = model(sourceModel, 'a91b0957-abf6-450b-8620-400000000001');
+  const target = model(destinationModel, 'a91b0957-abf6-450b-8620-400000000002');
+  const types = ['query', 'linked', 'dataset'];
+  const data = { additionalProperties: { $ref: '#/components/schemas/Tab' } };
+  const schema = { properties: { queryPresentations: { properties: { data } } } };
+  const post = { requestBody: { content: { 'application/json': { schema } } } };
+  const writes: OmniJsonRequest[] = [];
+  async function request(req: OmniJsonRequest): Promise<OmniJsonResponse> {
+    const { hostname, pathname, searchParams } = new URL(req.url);
+    const from = hostname === 'source.example.invalid';
+    const { metadata, files, viewNames, checksums } = from ? source : target;
+    const ok = (data: unknown) => ({ status: 200, data });
+    if (req.method !== 'GET') writes.push(req);
+    if (pathname === '/openapi.json') {
+      assert.equal(hostname, 'target.example.invalid');
+      assert.equal(req.headers.Authorization, undefined);
+      return ok({ paths: { '/api/v2/documents': { post } }, components: { schemas: { Tab: { properties: { type: { enum: types } } } } } });
+    }
+    assert.equal(req.headers.Authorization, 'Bearer test-only-key-' + hostname.split('.')[0]);
+    if (req.method !== 'GET') {
+      assert.equal(from, false);
+      assert.equal(req.method, 'POST');
+      assert.equal(pathname, '/api/v2/documents');
+      return { status: 201, data: { identifier: scope.destinationIdentifier } };
+    }
+    if (pathname === '/api/v1/models') {
+      assert.equal(searchParams.get('modelId'), metadata.id);
+      return ok({ records: [metadata] });
+    }
+    if (pathname === '/api/v1/models/' + metadata.id + '/yaml') {
+      assert.equal(searchParams.get('mode'), 'combined');
+      assert.equal(searchParams.get('fullyResolved'), 'true');
+      assert.equal(searchParams.get('includeChecksums'), 'true');
+      return ok({ files, viewNames, checksums });
+    }
+    const workbookModelId = from ? workbook : destinationWorkbook;
+    if (pathname === '/api/v1/models/' + workbookModelId + '/yaml') return ok({ files: emptyExtension });
+    const path = '/api/v2/documents/' + (from ? scope.sourceIdentifier : scope.destinationIdentifier);
+    if (pathname === path + '/app') return ok(app);
+    assert.equal(pathname, path);
+    if (!from && !writes.length) return { status: 404 };
+    return ok({ name: 'App', modelId: metadata.id, workbookModelId, app: { url: path + '/app' },
+      queryPresentations: from ? sourceTabs : publishedTabs });
+  }
+  const run = (action: 'preview' | 'apply', previewDigest?: string) => handleNativeAppCopy(new Request('http://localhost/api/native-app-copy', {
+    method: 'POST', body: JSON.stringify({ ...scope, action, previewDigest }),
+  }), { profile, request });
+  async function preview() {
+    const result = await (await run('preview')).json();
+    assert.equal(result.status, 'preview', result.error);
+    assert.match(result.previewDigest, /^[0-9a-f]{64}$/);
+    assert.equal(writes.length, 0);
+    return result;
+  }
+  return { run, preview, writes, source, target, types, dataset, tabs, publishedTabs, app };
+}
+
+test('topic-backed dataset tabs retain the exact ordered workbook and links without source model IDs', async () => {
+  const { run, preview, writes, tabs, app } = datasetScenario('withDefaults');
+  const plan = await preview();
+  assert.deepEqual(plan.queryNames, ['Total', 'Items', 'Linked']);
+  assert.doesNotMatch(JSON.stringify(plan), /test-only-key|base_view|dimensions:|<html>/);
+  const applied = await (await run('apply', plan.previewDigest)).json();
+  assert.equal(applied.status, 'verified', applied.error);
+  assert.equal(writes.length, 1);
+  assert.deepEqual(JSON.parse(writes[0].body!), {
+    name: 'App', description: null, identifier: scope.destinationIdentifier, modelId: destinationModel, queryPresentations: tabs, app,
+  });
+});
+
+test('dataset tabs reject unsupported resources, SQL and nonempty semantic queries before writing', async () => {
+  for (const patch of [
+    { fileUploadId: 'upload' }, { foreignModelId: destinationModel }, { miniUuid: 'mini' }, { isSql: true },
+    { sourceQueryPresentationKey: '7' }, { editingModelObjectName: 'other' }, { editingModelObjectNameChange: 'other' },
+    { topicName: null }, { model_extension_id: sourceQuery }, { query: null },
+    { aiConfig: { modelId: sourceModel } }, { visConfig: { fields: [{ foreignModelId: destinationModel }] } },
+    { resultConfig: { nested: { fileUploadId: 'upload' } } }, { filterOrder: ['unmapped'] },
+  ]) {
+    const { dataset, run, writes } = datasetScenario();
+    Object.assign(dataset, patch);
+    assert.equal((await run('preview')).status, 422, JSON.stringify(patch));
+    assert.equal(writes.length, 0);
+  }
+  for (const patch of [
+    { fileUploadId: 'upload' }, { foreignModelId: destinationModel }, { model_extension_id: sourceQuery },
+    { modelId: destinationModel }, { userEditedSQL: 'select 1' }, { sql: 'select 1' },
+    { fields: ['catalog_items.count'] }, { filters: { 'catalog_items.item_id': { is: 1 } } }, { table: 'other' },
+    { controls: ['control'] }, { join_via_map: { item: 'other' } }, { calculations: [{ sql: '1' }] },
+  ]) {
+    const { dataset, run, writes } = datasetScenario();
+    Object.assign(dataset.query, patch);
+    assert.equal((await run('preview')).status, 422, JSON.stringify(patch));
+    assert.equal(writes.length, 0);
+  }
+});
+
+test('dataset previews require create support, active shared models and unambiguous exact topic and view bindings', async () => {
+  const cases: Record<string, (fixture: ReturnType<typeof datasetScenario>) => void> = {
+    unsupported: ({ types }) => types.pop(),
+    sourceKind: ({ source }) => { source.metadata.modelKind = 'QUERY'; },
+    targetKind: ({ target }) => { target.metadata.modelKind = 'WORKBOOK'; },
+    connection: ({ target }) => { target.metadata.connectionId = ''; },
+    missingSourceTopic: ({ source }) => { delete source.files['Group/items.topic']; },
+    sameLabelOnly: ({ target }) => { delete target.files['Group/items.topic']; },
+    duplicateTopic: ({ target }) => {
+      target.files['Other/items.topic'] = target.files['Group/items.topic'];
+      target.checksums['Other/items.topic'] = 'revision-1';
+    },
+    noRevision: ({ target }) => { delete target.checksums['items.view']; },
+    invalidTopic: ({ source }) => { source.files['Group/items.topic'] = 'base_view: ['; },
+    invalidView: ({ target }) => { target.files['items.view'] = 'dimensions: {'; },
+    baseView: ({ target }) => { target.files['Group/items.topic'] = 'base_view: other\n'; },
+    missingView: ({ target }) => { delete target.viewNames['items.view']; },
+    ambiguousView: ({ target }) => {
+      target.viewNames['other.view'] = 'catalog_items';
+      target.files['other.view'] = target.files['items.view'];
+      target.checksums['other.view'] = 'revision-1';
+    },
+  };
+  for (const [issue, change] of Object.entries(cases)) {
+    const fixture = datasetScenario();
+    change(fixture);
+    assert.equal((await fixture.run('preview')).status, 422, issue);
+    assert.equal(fixture.writes.length, 0);
+  }
+});
+
+test('dataset apply rechecks source and destination evidence and rejects stale previews before writing', async () => {
+  for (const side of ['source', 'target'] as const) {
+    for (const file of ['Group/items.topic', 'items.view']) {
+      const fixture = datasetScenario();
+      const { previewDigest } = await fixture.preview();
+      fixture[side].files[file] += 'description: changed\n';
+      assert.equal((await fixture.run('apply', previewDigest)).status, 409, side + ' ' + file);
+      assert.equal(fixture.writes.length, 0);
+    }
+  }
+  const { target, run, preview, writes } = datasetScenario();
+  const { previewDigest } = await preview();
+  target.checksums['items.view'] = 'revision-2';
+  assert.equal((await run('apply', previewDigest)).status, 409);
+  assert.equal(writes.length, 0);
+});
+
+test('dataset copy reports divergent published tabs as unverified without retrying create', async () => {
+  const { run, preview, publishedTabs, writes } = datasetScenario();
+  const { previewDigest } = await preview();
+  publishedTabs.data['9'].type = 'query';
+  const result = await run('apply', previewDigest);
+  assert.equal(result.status, 502);
+  assert.equal((await result.json()).code, 'APP_COPY_UNVERIFIED');
+  assert.equal(writes.length, 1);
+});
+
 function authoredScenario() {
   const connectionId = 'a91b0957-abf6-450b-8620-400000000000';
   const uuid = (i: number) => 'a91b0957-abf6-450b-8620-' + String(i).padStart(12, '0');
