@@ -4,6 +4,7 @@ import { z } from 'zod';
 
 import { jsonHeaders } from '../security';
 import { dashboardWorkbookHasAuthoredDefinitions } from '../services/dashboardWorkbookCopy';
+import { datasetBinding, inspectDatasetModel, requireDatasetCreate } from '../services/nativeAppDatasets';
 import { getInstance, VAULT_SESSION_ABORT_SIGNAL, type SavedInstance } from '../services/nativeVault';
 import { requestOmniJson } from '../services/omniJsonTransport';
 import {
@@ -67,8 +68,9 @@ function workbookContent(doc: unknown, identifier: string, draft: boolean) {
   'Workbook tab keys or order are incomplete, or exceed the 48-tab create limit.');
 
   const bindings: Record<string, string> = {};
+  const datasets: ReturnType<typeof datasetBinding>[] = [];
   const tabs = Object.fromEntries(Object.entries(data).map(([key, value]) => {
-    requireState(record(value) && ['blank', 'query', 'sql', 'linked'].includes(String(value.type))
+    requireState(record(value) && typeof value.type === 'string' && ['blank', 'query', 'sql', 'linked', 'dataset'].includes(value.type)
       && !value.fileUploadId && !value.foreignModelId && !value.miniUuid,
     'A tab needs a separate upload, model, or unsupported workbook resource.');
     requireState(value.name == null || typeof value.name === 'string', 'A workbook tab has an invalid name.');
@@ -84,7 +86,7 @@ function workbookContent(doc: unknown, identifier: string, draft: boolean) {
       const extension = target.model_extension_id;
       if (extension != null && extension !== doc.modelId && extension !== doc.workbookModelId) {
         requireState(typeof extension === 'string' && z.uuid().safeParse(extension).success
-          && value.type !== 'linked' && value.sourceQueryPresentationKey == null,
+          && value.type !== 'linked' && value.type !== 'dataset' && value.sourceQueryPresentationKey == null,
         'The document contains an unrecognized query model binding.');
         requireState(!bindings[key] || bindings[key] === extension, 'A query has conflicting model bindings.');
         bindings[key] = extension;
@@ -93,6 +95,7 @@ function workbookContent(doc: unknown, identifier: string, draft: boolean) {
       delete target.model_extension_id;
     }
     if (query) tab.query = query;
+    if (tab.type === 'dataset') datasets.push(datasetBinding(tab));
     return [key, tab];
   }));
   requireState(new Set(Object.values(bindings)).size === Object.keys(bindings).length,
@@ -101,6 +104,7 @@ function workbookContent(doc: unknown, identifier: string, draft: boolean) {
     sourceModelId: doc.modelId,
     workbookModelId: doc.workbookModelId,
     bindings,
+    datasets,
     name: doc.name,
     description: doc.description ?? null,
     queryPresentations: { data: tabs, order },
@@ -244,18 +248,28 @@ export async function handleNativeAppCopy(req: Request, dependencies: {
       if (target.status !== 404) throw new CopyError(422, 'Could not check the destination identifier (HTTP ' + target.status + ').');
     }
 
-    const { sourceModelId, workbookModelId, bindings, byKey, evidenceByKey, ...content } = copy;
+    const { sourceModelId, workbookModelId, bindings, byKey, evidenceByKey, datasets, ...content } = copy;
     const authored = Object.keys(byKey).length > 0;
     const targetRead = (path: string, task: string) => read(destination!, path, task);
     let connectionId = '';
-    if (authored) {
+    let datasetEvidence;
+    if (authored || datasets.length) {
       const spec = await request({ method: 'GET', url: new URL('/openapi.json', destination.baseUrl).href,
         headers: { Accept: 'application/json' }, maximumResponseBytes: MAX_READ_BYTES, signal });
-      requireState(spec.status === 200, 'The destination API contract is unavailable for copying query models.');
-      requireQueryCopyRoutes(spec.data);
+      requireState(spec.status === 200, 'The destination API contract is unavailable for copying App dependencies.');
+      if (authored) requireQueryCopyRoutes(spec.data);
+      if (datasets.length) requireDatasetCreate(spec.data);
       const model = await modelMetadata(targetRead, scope.destinationModelId);
       requireState(['SHARED', 'SHARED_EXTENSION'].includes(String(model.modelKind)), 'Select a destination shared workbook base.');
       connectionId = model.connectionId as string;
+      if (datasets.length) {
+        const sourceRead = (path: string, task: string) => read(source, path, task);
+        const base = await modelMetadata(sourceRead, sourceModelId);
+        datasetEvidence = {
+          source: await inspectDatasetModel(sourceRead, base, datasets, 'source'),
+          destination: await inspectDatasetModel(targetRead, model, datasets, 'destination'),
+        };
+      }
     }
     const body = {
       ...content,
@@ -306,7 +320,7 @@ export async function handleNativeAppCopy(req: Request, dependencies: {
     const newQueryDestination = recovery ? undefined : await inspectNewQueryDestination(targetRead, scope.destinationModelId, byKey, evidenceByKey);
     const fingerprint = digest({ scope, sourceOrigin: source.baseUrl, destinationOrigin: destination.baseUrl,
       sourceProfileVersion: source.updatedAt, destinationProfileVersion: destination.updatedAt,
-      sourceModelId, workbookModelId, bindings, byKey, evidenceByKey, connectionId, body, recoveryState, newQueryDestination });
+      sourceModelId, workbookModelId, bindings, byKey, evidenceByKey, connectionId, datasetEvidence, body, recoveryState, newQueryDestination });
     const details = {
       sourceIdentifier: scope.sourceIdentifier, destinationIdentifier: scope.destinationIdentifier,
       destinationModelId: scope.destinationModelId, destinationFolderId: scope.destinationFolderId ?? null,
