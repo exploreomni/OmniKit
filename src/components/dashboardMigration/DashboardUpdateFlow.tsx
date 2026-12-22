@@ -123,7 +123,8 @@ function uncertainReceipt(preview: DashboardUpdatePreview, scope: UpdateScope, m
 function checkPreview(next: DashboardUpdatePreview, input: DashboardUpdateInput, source: Source, destination: SavedInstancePublic) {
   const targetId = input.targetIdentifier.includes('://')
     ? new URL(input.targetIdentifier).pathname.replace(/\/$/, '').split('/').pop() : input.targetIdentifier;
-  if (!next.id || !next.target.stableDocumentId || next.restoring || next.source.identifier !== input.sourceIdentifier || next.source.connectionId !== input.sourceConnectionId
+  if (!next.id || !next.target.stableDocumentId || next.restoring || Boolean(next.includeDescription) !== Boolean(input.includeDescription)
+    || next.source.identifier !== input.sourceIdentifier || next.source.connectionId !== input.sourceConnectionId
     || next.source.url !== source.url || next.target.identifier !== targetId
     || next.target.url !== `${new URL(destination.baseUrl).origin}/dashboards/${targetId}`
     || next.diff.removed.length !== input.removeKeys.length || next.diff.removed.some(key => !input.removeKeys.includes(key))) {
@@ -139,6 +140,7 @@ function TargetPicker({ source, destination, onReview }: {
 }) {
   const request = useUpdateRequest();
   const [reference, setReference] = useState('');
+  const [includeDescription, setIncludeDescription] = useState(false);
   const [catalog, setCatalog] = useState<DashboardUpdateTarget[]>();
   const [suggested, setSuggested] = useState(new Set<string>());
   const selected = catalog?.find(row => row.identifier === reference.trim());
@@ -166,7 +168,7 @@ function TargetPicker({ source, destination, onReview }: {
     if (!reference.trim()) return;
     const input: DashboardUpdateInput = {
       sourceInstanceId: source.instance.id, sourceConnectionId: source.connectionId, sourceIdentifier: source.document.identifier,
-      targetInstanceId: destination.id, targetIdentifier: reference.trim(), removeKeys: [],
+      targetInstanceId: destination.id, targetIdentifier: reference.trim(), removeKeys: [], includeDescription,
     };
     void request.run('Comparing published dashboards…', async signal => {
       if (/[?#@]/.test(input.targetIdentifier)) throw new Error('Use the plain dashboard URL without credentials or query parameters, or paste the dashboard identifier.');
@@ -199,6 +201,11 @@ function TargetPicker({ source, destination, onReview }: {
         ariaLabel="Search production dashboards by title or folder" placeholder="Search by title or folder"
         emptyLabel="No matching production dashboards" />}
       {selected && <DashboardUpdateTargetCard target={selected} instance={destination.label} />}
+      <label className="flex items-start gap-2 text-sm text-content-secondary">
+        <input type="checkbox" className="mt-1 accent-omni-600" disabled={request.busy} checked={includeDescription}
+          onChange={event => setIncludeDescription(event.target.checked)} />
+        Include the source description. A blank source description clears the destination description.
+      </label>
       <p className="text-xs leading-5 text-content-secondary">Use a normal dashboard address without sign-in parameters. OmniKit checks the dashboard’s current connection and model before preparing any changes.</p>
       {request.feedback}
       <div className="flex flex-wrap justify-end gap-2">
@@ -238,7 +245,7 @@ export function DashboardUpdateFlow({ source, destinations, operationChoice, ren
         onBack={() => setPreview(undefined)} onPrepared={setReceipt}
         recheck={async (removeKeys, signal) => {
           const input = { ...scope, sourceConnectionId: source.connectionId, sourceIdentifier: source.document.identifier,
-            targetIdentifier: preview.target.identifier, removeKeys };
+            targetIdentifier: preview.target.identifier, removeKeys, includeDescription: preview.includeDescription };
           return checkPreview(await dashboardUpdates.preview(input, signal), input, source, destination);
         }} />
     );
@@ -286,15 +293,18 @@ function ReviewDraft({ initial, scope, instanceLabel, renderSteps, onBack, reche
   const [preview, setPreview] = useState(initial);
   const [removals, setRemovals] = useState(initial.diff.removed);
   const [approvedRemovals, setApprovedRemovals] = useState(false);
+  const [approvedSql, setApprovedSql] = useState(false);
   const [stale, setStale] = useState(false);
   const { diff, target, source, restoring } = preview;
   const removable = [...diff.retained, ...diff.removed];
   const blocked = stale || diff.blockers.length > 0 || !preview.id || Boolean(request.error);
-  const canPrepare = !blocked && !request.busy && !preview.unchanged && (!diff.removed.length || approvedRemovals);
+  const canPrepare = !blocked && !request.busy && !preview.unchanged && (!diff.removed.length || approvedRemovals)
+    && (!diff.sqlKeys?.length || approvedSql);
 
   function refresh() {
     if (!recheck) return;
     setApprovedRemovals(false);
+    setApprovedSql(false);
     setStale(true);
     void request.run('Checking the selected changes…', signal => recheck(removals, signal), next => {
       if (!sameDashboard(next.target, target)) throw new Error('The destination changed. Select the production dashboard again.');
@@ -306,7 +316,8 @@ function ReviewDraft({ initial, scope, instanceLabel, renderSteps, onBack, reche
   function prepare() {
     if (!canPrepare) return;
     setApprovedRemovals(false);
-    void request.run('Preparing and checking the production draft…', () => dashboardUpdates.prepare(preview.id, preview.diff.removed),
+    setApprovedSql(false);
+    void request.run('Preparing and checking the production draft…', () => dashboardUpdates.prepare(preview.id, preview.diff.removed, diff.sqlKeys),
       result => onPrepared(checkReceipt(result, preview, scope)),
       message => onPrepared(uncertainReceipt(preview, scope, message), false));
   }
@@ -346,6 +357,13 @@ function ReviewDraft({ initial, scope, instanceLabel, renderSteps, onBack, reche
           </details>
         )}
         {stale && !request.busy && <p role="status" className="text-sm font-semibold text-amber-900">This review is out of date. Recheck changes to continue.</p>}
+        {!blocked && !!diff.sqlKeys?.length && (
+          <label className="flex items-start gap-2 text-sm font-semibold text-content-primary">
+            <input type="checkbox" className="mt-1 accent-omni-600" checked={approvedSql} disabled={request.busy}
+              onChange={event => setApprovedSql(event.target.checked)} />
+            I reviewed the SQL in Omni for tiles {diff.sqlKeys.join(', ')} and approve it for {target.name} on {target.connectionId}.
+          </label>
+        )}
         {!blocked && diff.removed.length > 0 && (
           <label className="flex items-start gap-2 text-sm font-semibold text-red-800">
             <input type="checkbox" className="mt-1 accent-omni-600" checked={approvedRemovals} disabled={request.busy}

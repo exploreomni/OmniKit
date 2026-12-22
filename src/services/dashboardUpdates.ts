@@ -10,8 +10,8 @@ export const dashboardUpdates = {
     request<DashboardUpdateTarget[]>('targets', { instanceId }, signal),
   preview: (input: DashboardUpdateInput, signal?: AbortSignal) =>
     request<DashboardUpdatePreview>('preview', input, signal),
-  prepare: (id: string, approvedRemovals: string[]) =>
-    request<DashboardUpdateReceipt>('prepare', { id, confirmDraft: true, approvedRemovals }),
+  prepare: (id: string, approvedRemovals: string[], approvedSqlKeys?: string[]) =>
+    request<DashboardUpdateReceipt>('prepare', { id, confirmDraft: true, approvedRemovals, approvedSqlKeys }),
   publish: (id: string, draftIdentifier: string) =>
     request<DashboardUpdateReceipt>('publish', { id, draftIdentifier, confirmExclusiveEditing: true }),
   verify: (id: string) => request<DashboardUpdateReceipt>('verify', { id }),

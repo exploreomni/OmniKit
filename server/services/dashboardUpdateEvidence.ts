@@ -3,7 +3,8 @@ import { isDeepStrictEqual } from 'node:util';
 import type { DashboardUpdateInput, DashboardUpdatePreview, DashboardUpdateTarget } from '../../shared/dashboardUpdate';
 import { dashboardReferenceIdentifier } from './dashboardDocumentLookup';
 import { authoredSnapshot, packageHash } from './dashboardPackagePlan';
-import { loadDashboardLocalModel, loadDashboardPackage, type DashboardPackageLocalModel } from './dashboardPackageTransport';
+import { extraViewFiles, readUpdateSchema, unusedGeneratedViews } from './dashboardUpdateSchema';
+import { dashboardThemeFingerprint, loadDashboardLocalModel, loadDashboardPackage, type DashboardPackageLocalModel } from './dashboardPackageTransport';
 import { dashboardSourceFieldReferences } from './dashboardSourceEvidence';
 import { dashboardWorkbookHasAuthoredDefinitions } from './dashboardWorkbookCopy';
 import { planDashboardPackageDependencies } from './dashboardPackageDependencies';
@@ -32,10 +33,11 @@ export function credentials(input: DashboardUpdateInput, restore = false) {
 }
 
 export function parseUpdateInput(raw: Record<string, unknown>): DashboardUpdateInput {
-  const { sourceInstanceId, sourceConnectionId, sourceIdentifier, targetInstanceId, targetIdentifier, removeKeys } = raw;
+  const { sourceInstanceId, sourceConnectionId, sourceIdentifier, targetInstanceId, targetIdentifier, removeKeys, includeDescription } = raw;
   if (!identifier(sourceInstanceId) || !identifier(sourceConnectionId) || !identifier(sourceIdentifier)
     || !identifier(targetInstanceId) || typeof targetIdentifier !== 'string' || targetIdentifier.length > 2048
     || !Array.isArray(removeKeys) || removeKeys.length > 500 || !removeKeys.every(key => identifier(key))
+    || (includeDescription !== undefined && typeof includeDescription !== 'boolean')
     || new Set(removeKeys).size !== removeKeys.length) {
     throw new DashboardUpdateError('Choose one source dashboard and one published destination dashboard.', 400);
   }
@@ -51,7 +53,8 @@ export function parseUpdateInput(raw: Record<string, unknown>): DashboardUpdateI
   if (origin(source) === origin(target) && sourceIdentifier === slug) {
     throw new DashboardUpdateError('Select a different production dashboard. The source is read-only.');
   }
-  return { sourceInstanceId, sourceConnectionId, sourceIdentifier, targetInstanceId, targetIdentifier: slug, removeKeys: removeKeys.sort() };
+  return { sourceInstanceId, sourceConnectionId, sourceIdentifier, targetInstanceId, targetIdentifier: slug, removeKeys: removeKeys.sort(),
+    ...(includeDescription ? { includeDescription: true } : {}) };
 }
 
 function inventoryTarget(instance: SavedInstance, doc: OmniDocumentRecord): DashboardUpdateTarget {
@@ -63,7 +66,8 @@ function inventoryTarget(instance: SavedInstance, doc: OmniDocumentRecord): Dash
   };
 }
 
-const eligible = (doc: OmniDocumentRecord) => doc.hasDashboard === true && !doc.deleted
+const nonApp = (doc: OmniDocumentRecord) => doc.hasApp === false && doc.type?.trim().toLowerCase() !== 'app';
+const eligible = (doc: OmniDocumentRecord) => doc.hasDashboard === true && nonApp(doc) && !doc.deleted
   && !!doc.name && identifier(doc.identifier) && identifier(doc.connectionId);
 
 export async function listUpdateTargets(instanceId: string, signal?: AbortSignal) {
@@ -179,6 +183,9 @@ export async function readPublished(instance: SavedInstance, slug: string, produ
   ]);
   const matches = inventory.documents.filter(doc => doc.identifier === slug);
   const doc = matches[0];
+  if (doc && (!nonApp(doc) || state.app != null)) {
+    throw new DashboardUpdateError('Choose a dashboard that Omni can confirm has no App attached.');
+  }
   if (!inventory.pagination.complete || matches.length !== 1 || !eligible(doc) || !Array.isArray(state.containers)
     || !doc.updateEvidence?.pathMatches || state.name !== doc.name || state.draftOf || (state.identifier && state.identifier !== slug)
     || !identifier(state.modelId) || !identifier(state.workbookModelId)
@@ -196,27 +203,32 @@ export async function readPublished(instance: SavedInstance, slug: string, produ
   const [model, connections, access] = await Promise.all([
     client.getModelYaml(pkg.sharedModelId, { mode: 'combined', fullyResolved: false, includeChecksums: true }),
     client.listConnections(),
-    production ? client.listDocumentAccessInventory(slug) : undefined,
+    production ? client.listDocumentAccessInventory(slug).catch(() => {
+      signal?.throwIfAborted();
+      throw new DashboardUpdateError('The destination access list could not be verified. Check inherited and direct permissions before reviewing again.');
+    }) : undefined,
   ]);
   const dialect = connections.find(row => row.id === pkg.connectionId && !row.deletedAt)?.dialect;
   if (!dialect || (production && !access?.pagination.complete)) throw new DashboardUpdateError('The connection or production access list could not be verified.');
   const files = authoredSnapshot(model).files;
   const workbookFiles = pkg.localModels.find(local => local.scope === 'workbook')!.files;
   const queries = queryBindings(queryReferences(state), pkg.localModels);
+  const themeHash = production ? dashboardThemeFingerprint(pkg.exportPayload) : undefined;
   const protectedHash = packageHash({
-    identity, metadata: doc.updateEvidence.metadataHash, folderId: doc.folderId, labels: doc.labels?.slice().sort(),
+    identity, themeHash, metadata: doc.updateEvidence.metadataHash, folderId: doc.folderId, labels: doc.labels?.slice().sort(),
     dialect, model: files, workbookFiles, queries: queryStructure(queries), abilities: state.abilities,
     access: access?.principals.map(({ id, type, isOwner, role, accessSource, accessBoost }) =>
       packageHash([id, type, isOwner, role, accessSource, accessBoost])).sort(),
   });
-  return { identity, state, client, dialect, pkg, files, workbookFiles, queries,
+  return { identity, state, client, dialect, pkg, model, files, workbookFiles, queries, themeHash,
     protectedHash, hash: dashboardUpdateFingerprint(state, queries) };
 }
 
 type Published = Awaited<ReturnType<typeof readPublished>>;
 
-function modelBlockers(source: Published, target: Published): string[] {
+async function compareModels(source: Published, target: Published, signal?: AbortSignal) {
   const problems = new Set<string>();
+  let sharedSchemaHash: string | undefined;
   const normalize = (dialect: string) => dialect.toLowerCase().replace(/[\s_-]/g, '');
   if (normalize(source.dialect) !== normalize(target.dialect)) problems.add('Prepare matching SQL dialects before updating this dashboard.');
   if (!isDeepStrictEqual(queryStructure(source.queries), queryStructure(target.queries))) {
@@ -226,7 +238,16 @@ function modelBlockers(source: Published, target: Published): string[] {
     && [source, target].some(row => dashboardWorkbookHasAuthoredDefinitions(row.workbookFiles))) {
     problems.add('Workbook-local definitions differ. Align the workbook in Omni and review again.');
   }
-  if (packageHash(source.files) !== packageHash(target.files)) {
+  if (extraViewFiles(source.files, target.files)) {
+    try {
+      const [left, right] = await Promise.all([readUpdateSchema(source), readUpdateSchema(target)]);
+      const references = [source, target].flatMap(row => [row.state, row.pkg.exportPayload, row.pkg.localModels]);
+      if (unusedGeneratedViews(left, right, references)) sharedSchemaHash = right?.hash;
+    } catch {
+      signal?.throwIfAborted();
+    }
+    if (!sharedSchemaHash) problems.add('Extra destination views could not be verified as unused schema views. Check the published model extensions, view bindings and access rules in Omni.');
+  } else if (packageHash(source.files) !== packageHash(target.files)) {
     const refs = dashboardSourceFieldReferences(source.state.queryPresentations);
     const dependencies = planDashboardPackageDependencies({ sourceFiles: source.files, targetFiles: target.files,
       localFiles: source.workbookFiles, topicNames: source.pkg.topicNames, fieldRefs: [...new Set([...source.pkg.fieldRefs, ...refs])] });
@@ -235,7 +256,7 @@ function modelBlockers(source: Published, target: Published): string[] {
       problems.add(file.fileName + ' needs a separate model change. Resolve it before updating the dashboard.');
     }
   }
-  return [...problems];
+  return { problems: [...problems], sharedSchemaHash };
 }
 
 export async function reviewUpdate(input: DashboardUpdateInput, restore?: DashboardUpdateEntry, signal?: AbortSignal) {
@@ -249,20 +270,28 @@ export async function reviewUpdate(input: DashboardUpdateInput, restore?: Dashbo
     || source.state.workbookModelId === target.state.workbookModelId)) {
     throw new DashboardUpdateError('Select a distinct source on the reviewed connection.');
   }
+  let sharedSchemaHash = restore?.approval.sharedSchemaHash;
   if (restore && (restore.approval.expectedHash !== target.hash || restore.approval.protectedHash !== target.protectedHash
+    || (sharedSchemaHash && (await readUpdateSchema(target))?.hash !== sharedSchemaHash)
     || restore.draftModelId !== target.state.workbookModelId)) {
     throw new DashboardUpdateError('Production changed after this release. Review intervening edits in Omni before restoring.');
   }
   const sourceState = source?.state ?? readSnapshot(restore!);
   const result = buildDashboardUpdateDiff(sourceState, target.state, { removeKeys: input.removeKeys,
+    includeDescription: input.includeDescription,
     sourceQueries: source?.queries ?? restore?.approval.targetQueries, targetQueries: target.queries,
     sourceConnectionId: source?.identity.connectionId ?? target.identity.connectionId, targetConnectionId: target.identity.connectionId });
   const { added, changed, retained, removed } = result.diff;
   result.diff.tiles = tileChanges(target.state, result.expected, [...added, ...changed, ...retained, ...removed]);
-  if (source) result.diff.blockers.push(...modelBlockers(source, target));
+  if (source) {
+    const comparison = await compareModels(source, target, signal);
+    result.diff.blockers.push(...comparison.problems);
+    sharedSchemaHash = comparison.sharedSchemaHash;
+  }
   const expectedHash = dashboardUpdateFingerprint(result.expected, target.queries);
   const reversible = !result.diff.blockers.length && target.hash !== expectedHash && (() => {
     const reverse = buildDashboardUpdateDiff(target.state, result.expected, { removeKeys: added,
+      includeDescription: input.includeDescription,
       sourceQueries: target.queries, targetQueries: target.queries,
       sourceConnectionId: target.identity.connectionId, targetConnectionId: target.identity.connectionId });
     return !reverse.diff.blockers.length && dashboardUpdateFingerprint(reverse.expected, target.queries) === target.hash;
@@ -274,11 +303,13 @@ export async function reviewUpdate(input: DashboardUpdateInput, restore?: Dashbo
     result.diff.blockers.push('The reverse patch cannot restore all original content. Review this release in Omni.');
   }
   const preview: DashboardUpdatePreview = {
+    ...(input.includeDescription ? { includeDescription: true } : {}),
     id: randomUUID(), source: source?.identity ?? { ...target.identity, name: 'Previous production version' },
     target: target.identity, diff: result.diff, unchanged: !result.diff.blockers.length && target.hash === expectedHash, restoring: !!restore,
   };
   const approval: DashboardUpdateApproval = {
     version: 1, input, reversible, restoreFrom: restore?.receipt.id, credentials: boundary,
+    ...(sharedSchemaHash ? { sharedSchemaHash } : {}),
     sourceHash: source ? packageHash([source.identity, source.hash, source.protectedHash, source.state.workbookModelId, source.queries]) : restore!.approval.targetHash,
     targetWorkbookId: target.pkg.workbookModelId!, targetQueries: target.queries, workbookFilesHash: packageHash(target.workbookFiles),
     targetHash: target.hash, protectedHash: target.protectedHash, expectedHash,

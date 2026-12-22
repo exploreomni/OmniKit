@@ -6,6 +6,7 @@ export interface DashboardUpdateInput {
   targetInstanceId: string;
   targetIdentifier: string;
   removeKeys: string[];
+  includeDescription?: boolean;
 }
 
 export interface DashboardUpdateTarget {
@@ -22,6 +23,8 @@ export interface DashboardUpdateTarget {
 }
 
 export interface DashboardUpdateDiff {
+  /** Existing SQL tiles requiring explicit approval before drafting. SQL text stays out of receipts. */
+  sqlKeys?: string[];
   tiles?: Array<{ key: string; before?: string; after?: string; changes: string[] }>;
   added: string[];
   changed: string[];
@@ -34,6 +37,7 @@ export interface DashboardUpdateDiff {
 
 export interface DashboardUpdatePreview {
   id: string;
+  includeDescription?: boolean;
   source: DashboardUpdateTarget;
   target: DashboardUpdateTarget;
   diff: DashboardUpdateDiff;

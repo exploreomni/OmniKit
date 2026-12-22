@@ -2432,7 +2432,7 @@ export class OmniClient {
         || rawRole === 'VIEWER'
         || rawRole === 'EDITOR'
         || rawRole === 'MANAGER'
-        || (rawRole === 'OWNER' && raw.isOwner === true && type === 'user' && raw.accessSource === 'direct')
+        || (rawRole === 'OWNER' && raw.isOwner === true && type === 'user')
         ? rawRole
         : undefined;
       const accessSource = raw.accessSource === 'folder' ? 'folder' : raw.accessSource === 'direct' ? 'direct' : undefined;

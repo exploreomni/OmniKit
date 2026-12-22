@@ -21,6 +21,7 @@ export interface DashboardUpdateApproval {
   workbookFilesHash: string;
   expectedHash: string;
   protectedHash: string;
+  sharedSchemaHash?: string;
   patchHash: string;
 }
 
