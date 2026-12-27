@@ -181,7 +181,7 @@ function datasetScenario(shape: 'minimal' | 'withDefaults' = 'minimal') {
       assert.equal(req.headers.Authorization, undefined);
       return ok({ paths: { '/api/v2/documents': { post } }, components: { schemas: { Tab: { properties: { type: { enum: types } } } } } });
     }
-    assert.equal(req.headers.Authorization, 'Bearer test-only-key-' + hostname.split('.')[0]);
+    assert.equal(req.headers.Authorization, 'Bearer ' + fixtureKeys[hostname.split('.')[0]]);
     if (req.method !== 'GET') {
       assert.equal(from, false);
       assert.equal(req.method, 'POST');
@@ -224,7 +224,8 @@ test('topic-backed dataset tabs retain the exact ordered workbook and links with
   const { run, preview, writes, tabs, app } = datasetScenario('withDefaults');
   const plan = await preview();
   assert.deepEqual(plan.queryNames, ['Total', 'Items', 'Linked']);
-  assert.doesNotMatch(JSON.stringify(plan), /test-only-key|base_view|dimensions:|<html>/);
+  assert.doesNotMatch(JSON.stringify(plan), /base_view|dimensions:|<html>/);
+  assert.doesNotMatch(JSON.stringify(plan), fixturePattern);
   const applied = await (await run('apply', plan.previewDigest)).json();
   assert.equal(applied.status, 'verified', applied.error);
   assert.equal(writes.length, 1);
