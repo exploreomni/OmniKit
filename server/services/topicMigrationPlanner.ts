@@ -63,6 +63,12 @@ function readYaml(text: string): unknown {
   return document.toJS({ maxAliasCount: 0 });
 }
 
+/** Validate a resolved model file using the same bounds and YAML restrictions as topic planning. */
+export function isModelYamlMapping(text: string): boolean {
+  try { return object(readYaml(text)); }
+  catch { return false; }
+}
+
 export function inventoryMigrationTopics(files: Record<string, string>): TopicMigrationTopic[] {
   return Object.keys(files).filter((file) => file.endsWith('.topic')).sort().map((fileName) => {
     const result: TopicMigrationTopic = { id: fileName, name: stem(fileName), fileName };

@@ -187,6 +187,7 @@ test('folder label bulk updates are documented controlled writes', () => {
 
 test('method-specific documentation links retain documented operation status', () => {
   const documentedOperations = [
+    ['GET', '/api/v1/documents/document-1/drafts', 'https://docs.omni.co/api/documents/list-document-drafts'],
     ['PATCH', '/api/v1/documents/document-1/labels', 'https://docs.omni.co/api/document-labels/bulk-update-document-labels'],
     ['POST', '/api/v1/models/model-1/yaml', 'https://docs.omni.co/api/models/create-or-update-yaml-files'],
     ['DELETE', '/api/v1/models/model-1/yaml', 'https://docs.omni.co/api/models/delete-a-yaml-file'],
