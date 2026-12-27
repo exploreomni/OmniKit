@@ -357,6 +357,17 @@ function themeDefinition(link: Record<string, unknown>): Record<string, unknown>
     !['id', 'organizationId', 'createdAt', 'updatedAt', 'deletedAt', 'embedJsonHash'].includes(key)));
 }
 
+/** An update must keep the destination theme itself, even if another theme looks identical. */
+export function dashboardThemeFingerprint(exported: Record<string, unknown>): string | undefined {
+  const dashboard = exported.dashboard;
+  if (!record(dashboard)) return fail('The destination dashboard is missing from the export.');
+  const link = dashboard.dashboardCustomTheme;
+  if (link == null) return undefined;
+  const definition = record(link) ? themeDefinition(link) : undefined;
+  if (!record(link) || !definition) return fail('The destination custom theme could not be verified.');
+  return hash([link.customThemeId, definition]);
+}
+
 /** Omni serializes tab order and stable tab keys as key:miniUuid pairs. Only the paired miniUUID changes. */
 function tabBindings(value: string, mapping?: Record<string, string>): Array<[string, string]> {
   const keys = new Set<string>(), tiles = new Set<string>();

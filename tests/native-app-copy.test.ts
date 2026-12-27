@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable, Writable } from 'node:stream';
@@ -20,8 +21,10 @@ const scope = {
   sourceInstanceId: 'source', destinationInstanceId: 'target', sourceIdentifier: 'source-app',
   destinationIdentifier: 'target-app', destinationModelId: destinationModel,
 };
+const fixtureKeys: Record<string, string> = { source: randomUUID(), target: randomUUID() };
+const fixturePattern = new RegExp(Object.values(fixtureKeys).join('|'));
 const profile = (id: string): SavedInstance => ({
-  id, baseUrl: 'https://' + id + '.example.invalid', apiKey: 'test-only-key-' + id, role: 'both', updatedAt: '1',
+  id, baseUrl: 'https://' + id + '.example.invalid', apiKey: fixtureKeys[id], role: 'both', updatedAt: '1',
 } as SavedInstance);
 
 function scenario() {
@@ -38,7 +41,7 @@ function scenario() {
   };
   async function request(req: OmniJsonRequest): Promise<OmniJsonResponse> {
     const { hostname, pathname } = new URL(req.url);
-    assert.equal(req.headers.Authorization, 'Bearer test-only-key-' + hostname.split('.')[0]);
+    assert.equal(req.headers.Authorization, 'Bearer ' + fixtureKeys[hostname.split('.')[0]]);
     if (hostname === 'source.example.invalid') {
       assert.equal(req.method, 'GET');
       if (pathname.endsWith('/yaml')) {
@@ -80,7 +83,8 @@ test('native App copy verifies published HTML, sandbox settings, named query key
   assert.equal(preview.queryModelFileCount, 0);
   assert.deepEqual(preview.queryNames, ['My query']);
   assert.equal(state.writes.length, 0);
-  assert.doesNotMatch(JSON.stringify(preview), /<html>|example\.count|test-only-key/);
+  assert.doesNotMatch(JSON.stringify(preview), /<html>|example\.count/);
+  assert.doesNotMatch(JSON.stringify(preview), fixturePattern);
   const applied = await run('apply', { previewDigest: preview.previewDigest });
   assert.equal((await applied.json()).status, 'verified');
   assert.equal(state.writes.length, 1);
@@ -177,7 +181,7 @@ function datasetScenario(shape: 'minimal' | 'withDefaults' = 'minimal') {
       assert.equal(req.headers.Authorization, undefined);
       return ok({ paths: { '/api/v2/documents': { post } }, components: { schemas: { Tab: { properties: { type: { enum: types } } } } } });
     }
-    assert.equal(req.headers.Authorization, 'Bearer test-only-key-' + hostname.split('.')[0]);
+    assert.equal(req.headers.Authorization, 'Bearer ' + fixtureKeys[hostname.split('.')[0]]);
     if (req.method !== 'GET') {
       assert.equal(from, false);
       assert.equal(req.method, 'POST');
@@ -220,7 +224,8 @@ test('topic-backed dataset tabs retain the exact ordered workbook and links with
   const { run, preview, writes, tabs, app } = datasetScenario('withDefaults');
   const plan = await preview();
   assert.deepEqual(plan.queryNames, ['Total', 'Items', 'Linked']);
-  assert.doesNotMatch(JSON.stringify(plan), /test-only-key|base_view|dimensions:|<html>/);
+  assert.doesNotMatch(JSON.stringify(plan), /base_view|dimensions:|<html>/);
+  assert.doesNotMatch(JSON.stringify(plan), fixturePattern);
   const applied = await (await run('apply', plan.previewDigest)).json();
   assert.equal(applied.status, 'verified', applied.error);
   assert.equal(writes.length, 1);
@@ -356,7 +361,7 @@ function authoredScenario() {
         '/api/v1/documents/{id}/drafts': { get: {} }, [d]: { patch: {} }, [d + '/publish']: { post: {} },
       } });
     }
-    assert.equal(req.headers.Authorization, 'Bearer test-only-key-' + hostname.split('.')[0]);
+    assert.equal(req.headers.Authorization, 'Bearer ' + fixtureKeys[hostname.split('.')[0]]);
     const from = hostname.startsWith('source.');
     if (from) assert.equal(req.method, 'GET');
     const body = req.body ? JSON.parse(req.body) : {};
@@ -525,7 +530,8 @@ test('App copy gates authored files on destination capability, ownership, unchan
     assert.equal(failure.code, 'APP_COPY_UNVERIFIED');
     assert.ok(failure.error.includes(failure.stage));
     assert.match(failure.error, /destination target-app, draft draft-test/);
-    assert.doesNotMatch(failure.error, /Simulated response loss|test-only-key/);
+    assert.doesNotMatch(failure.error, /Simulated response loss/);
+    assert.doesNotMatch(failure.error, fixturePattern);
     assert.equal(stages.published, issue === 'changedPublishedYaml');
     assert.equal((await run('apply', pre.previewDigest)).status, 409);
     assert.equal(writes.filter(w => w.path === '/api/v2/documents').length, 1);
@@ -553,7 +559,7 @@ test('App copy only accepts saved profiles and omits saved credential material f
   state.app.html += profile('source').apiKey;
   const result = await run('preview');
   assert.equal(result.status, 422);
-  assert.doesNotMatch(await result.text(), /test-only-key-source/);
+  assert.doesNotMatch(await result.text(), fixturePattern);
   assert.equal(state.writes.length, 0);
 });
 

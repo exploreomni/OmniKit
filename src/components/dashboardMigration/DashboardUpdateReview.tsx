@@ -93,7 +93,7 @@ export function DashboardUpdateReview({ diff }: { diff: DashboardUpdateDiff }) {
         </section>
         <section>
           <h3 className="mb-2 font-semibold text-content-primary">What stays the same</h3>
-          <p>Production dashboard URL, title, folder, connection, model and access settings.</p>
+          <p>Production dashboard URL, title, folder, theme, connection, model and access settings.</p>
           {diff.retained.length > 0 && <Changes label="retained production-only tile" diff={diff} group="retained" />}
         </section>
       </div>
