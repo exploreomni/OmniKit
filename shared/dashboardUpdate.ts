@@ -52,6 +52,7 @@ export interface DashboardUpdateReceipt extends DashboardUpdatePreview {
   updatedAt: number;
   canRestore: boolean;
   canPublish: boolean;
+  requiresReconciliation?: boolean;
   sourceInstanceId: string;
   targetInstanceId: string;
 }

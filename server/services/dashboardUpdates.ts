@@ -47,6 +47,7 @@ function requiredEntry(id: string) {
 }
 
 async function recheck(approval: DashboardUpdateApproval, signal?: AbortSignal) {
+  requireUpdate(approval.version === 2, 'This older review cannot authorize a write. Reconcile it in History and start a new review.');
   const restore = approval.restoreFrom ? requiredEntry(approval.restoreFrom) : undefined;
   const review = await reviewUpdate(approval.input, restore, signal);
   requireUpdate(!review.preview.diff.blockers.length && !review.preview.unchanged && review.patches.length
@@ -218,8 +219,21 @@ async function verify(entry: DashboardUpdateEntry, signal?: AbortSignal, closing
   session.throwIfAborted();
   if (!receipt.target.stableDocumentId || live.identity.stableDocumentId !== receipt.target.stableDocumentId
     || schema?.hash !== approval.sharedSchemaHash
-    || live.protectedHash !== approval.protectedHash || entry.publicationMismatch) {
+    || !live.matchesProtection(approval) || entry.publicationMismatch) {
     return finish(entry, 'unverified', 'Production identity, access, theme, model or publication evidence differs. Inspect the original dashboard in Omni.');
+  }
+  if (approval.version === 1) {
+    const original = live.hash === approval.targetHash && live.state.workbookModelId === approval.targetWorkbookId;
+    const published = live.hash === approval.expectedHash && !!entry.draftModelId && live.state.workbookModelId === entry.draftModelId;
+    if (!original && !published) {
+      return finish(entry, 'unverified', 'The live content or workbook differs from both recorded versions. Review intervening edits in Omni.');
+    }
+    if (!closing) {
+      return finish(entry, 'unverified', 'The recorded content matches. Check the theme and inherited access in Omni and resolve any outstanding draft before closing this older review.');
+    }
+    requireUpdate(!await mainDraft(live.client, receipt.target.identifier), 'A main draft still exists. Resolve it in Omni first.');
+    session.throwIfAborted();
+    return finish(entry, 'closed', 'Older review closed after operator checks. Start a new review before publishing any further changes.');
   }
   if (live.hash === approval.expectedHash) {
     if (!entry.draftModelId || live.state.workbookModelId !== entry.draftModelId) {
@@ -291,6 +305,7 @@ export async function dashboardUpdateAction(action: string, body: unknown, signa
   };
   if (action === 'preview' && Object.hasOwn(raw, 'includeDescription')) allowed.preview.push('includeDescription');
   if (action === 'prepare' && Object.hasOwn(raw, 'approvedSqlKeys')) allowed.prepare.push('approvedSqlKeys');
+  if (action === 'close' && Object.hasOwn(raw, 'confirmLegacyReview')) allowed.close.push('confirmLegacyReview');
   if (!Object.hasOwn(allowed, action) || Object.keys(raw).length !== allowed[action].length
     || !allowed[action].every(key => Object.hasOwn(raw, key))) {
     throw new DashboardUpdateError('Invalid dashboard update operation.', 400);
@@ -307,7 +322,11 @@ export async function dashboardUpdateAction(action: string, body: unknown, signa
     const entry = requiredEntry(id);
     if (action === 'publish' && raw.confirmExclusiveEditing === true) return await publish(entry, raw.draftIdentifier, signal);
     if (action === 'verify') return await verify(entry, signal);
-    if (action === 'close' && raw.confirmNoDraft === true) return await verify(entry, signal, true);
+    if (action === 'close' && raw.confirmNoDraft === true) {
+      requireUpdate(entry.approval.version !== 1 || raw.confirmLegacyReview === true,
+        'Confirm the production content, theme and inherited access in Omni before closing this older review.');
+      return await verify(entry, signal, true);
+    }
     if (action === 'restore' && publicReceipt(entry).canRestore) {
       return await preview({ ...entry.approval.input, removeKeys: entry.receipt.diff.added }, entry, signal);
     }

@@ -118,7 +118,7 @@ function editedSql(tile: Tile) {
 
 // Match the whole semantic projection, including the precise field tokens and
 // topic. A previously saved expression does not make a semantic tab raw SQL.
-function isParsedProjection(previous: Tile, next: Tile): boolean {
+function parsedProjection(previous: Tile, next: Tile): false | 'projection' | 'filter-removed' {
   const name = next.topicName;
   if (!text(name) || !/^[A-Za-z_][\w/]*$/.test(name)) return false;
   for (const tile of [previous, next]) {
@@ -136,12 +136,13 @@ function isParsedProjection(previous: Tile, next: Tile): boolean {
   if (!projection || projection[1] !== fields.map(field => '${' + field + '}').join(',')
     || projection[2] !== '${' + name + '}') return false;
   if (fields.length === 5 && /^order by 1 asc,2 asc,3 asc limit 2000$/i.test(projection[3])) {
-    return prior === '' || (text(prior) && normalize(prior) === normalize(sql));
+    return prior === '' || (text(prior) && normalize(prior) === normalize(sql)) ? 'projection' : false;
   }
   if (fields.length !== 2 || !same(previous.query?.fields, fields) || !text(prior)
     || !/^order by 1 asc$/i.test(projection[3])) return false;
-  const existing = /^select (\S+) from (\S+) (?:where \$\{[A-Za-z_][\w/]*\.[A-Za-z_]\w*(?:\[\w+\])?\} = 1 )?order by 1 asc$/i.exec(normalize(prior));
-  return !!existing && existing[1] === projection[1] && existing[2] === projection[2];
+  const existing = /^select (\S+) from (\S+) (where \$\{[A-Za-z_][\w/]*\.[A-Za-z_]\w*(?:\[\w+\])?\} = 1 )?order by 1 asc$/i.exec(normalize(prior));
+  if (!existing || existing[1] !== projection[1] || existing[2] !== projection[2]) return false;
+  return existing[3] ? 'filter-removed' : 'projection';
 }
 
 function content(state: Row) {
@@ -362,30 +363,33 @@ function nativePlacements(layout: Row[], keys: string[]): string[] | undefined {
   const occupied: string[] = [];
   const queries = new Set<string>();
   let inline = false;
-  function visit(node: unknown): boolean {
+  // Allow rearranging siblings, but keep each binding on its original page path.
+  function visit(node: unknown, pages: readonly string[]): boolean {
     if (!record(node) || !text(node.instanceKey) || node.referenceKey != null) return false;
     const attached = record(node.metadata) ? node.metadata.attachedQueryKey : undefined;
     if (attached != null) {
       if (!text(attached) || !keys.includes(attached)) return false;
-      occupied.push(JSON.stringify(['attached', node.instanceKey, attached]));
+      occupied.push(JSON.stringify(['attached', pages, node.instanceKey, attached]));
     }
     if (node.containerType === 'page') {
-      occupied.push(JSON.stringify(['page', node.instanceKey]));
-      return visit(node.container);
+      occupied.push(JSON.stringify(['page', pages, node.instanceKey]));
+      return node.children == null && visit(node.container, [...pages, node.instanceKey]);
     }
+    if (node.container != null) return false;
     if (node.containerType === 'grid' || node.containerType === 'stack') {
-      return Array.isArray(node.children) && node.children.every(visit);
+      return Array.isArray(node.children) && node.children.every(child => visit(child, pages));
     }
+    if (node.children != null) return false;
     if (node.type === 'inline-text') {
       inline = true;
       return true;
     }
     if (node.type !== 'query' || !text(node.id) || !keys.includes(node.id)) return false;
-    occupied.push(JSON.stringify(['query', node.instanceKey, node.id, node.as]));
+    occupied.push(JSON.stringify(['query', pages, node.instanceKey, node.id, node.as]));
     queries.add(node.id);
     return true;
   }
-  if (!layout.every(visit) || !inline || !keys.length || queries.size !== keys.length) return undefined;
+  if (!layout.every(node => visit(node, [])) || !inline || !keys.length || queries.size !== keys.length) return undefined;
   return occupied.sort();
 }
 
@@ -471,9 +475,13 @@ export function buildDashboardUpdateDiff(source: Row, target: Row, options: Opti
       if (editedSql(next) || (old && editedSql(old))) {
         const existingSql = old && editedSql(old) && old.isSql === next.isSql
           && (old.isSql === true || (old.isSql == null && old.type === 'sql'));
-        check(old && editedSql(next) && (existingSql || isParsedProjection(old, next))
+        const projection = old && !existingSql && parsedProjection(old, next);
+        check(old && editedSql(next) && (existingSql || projection)
           && text(options.sourceConnectionId) && text(options.targetConnectionId),
           `Tile ${key} needs a matching saved SQL tile or supported topic projection on both verified connections. Review it in Omni.`);
+        if (projection === 'filter-removed') {
+          diff.warnings.push(`Tile ${key} removes a production SQL filter. More rows may be visible. Check the results for restricted viewers before approving this change.`);
+        }
         (diff.sqlKeys ??= []).push(key);
       }
       // V2 replaces a whole presentation by key. Even a title edit would
@@ -533,7 +541,7 @@ export function buildDashboardUpdateDiff(source: Row, target: Row, options: Opti
     if (!replace && !same(incoming.containers, current.containers)) {
       walk([incoming.containers, current.containers], row => {
         check(row.type !== 'inline-text',
-          'Inline cards require matching query placements and no controls. Confirm the layout in Omni before replacing them.');
+          'Inline cards require matching query placements and attachments on the same pages, with no controls. Confirm the layout in Omni before replacing them.');
       });
     }
     if (!replace) alignSimpleLayout(incoming.containers, current.containers);

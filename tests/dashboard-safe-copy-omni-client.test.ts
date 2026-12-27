@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -439,7 +440,7 @@ test('locking the vault aborts an in-flight read and permanently invalidates the
       label: 'Vault-bound safe-copy instance',
       role: 'both',
       baseUrl: 'https://93.184.216.34',
-      apiKey: 'fictional-vault-bound-safe-copy-key',
+      apiKey: randomUUID(),
       metricFilter: {
         connectionDatabaseContains: [],
         connectionDatabaseExact: [],

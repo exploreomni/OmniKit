@@ -9,7 +9,8 @@ export class DashboardUpdateError extends Error {
 }
 
 export interface DashboardUpdateApproval {
-  version: 1;
+  // Version 2 pins both the destination theme and inherited grant folders.
+  version: 1 | 2;
   reversible: boolean;
   input: DashboardUpdateInput;
   restoreFrom?: string;
@@ -61,7 +62,7 @@ export function readSnapshot(entry: DashboardUpdateEntry): Record<string, unknow
 
 export function entries() {
   const rows = readDashboardUpdates();
-  if (rows.some(row => row?.approval?.version !== 1 || !row.receipt?.id || !(row.receipt.target?.stableDocumentId || row.receipt.target?.documentId))) {
+  if (rows.some(row => ![1, 2].includes(row?.approval?.version) || !row.receipt?.id || !(row.receipt.target?.stableDocumentId || row.receipt.target?.documentId))) {
     throw new DashboardUpdateError('Dashboard history needs reconciliation before another update.');
   }
   const current = rows.filter(row => !expired(row));
@@ -81,11 +82,15 @@ export function publicReceipt(entry: DashboardUpdateEntry): DashboardUpdateRecei
   const receipt = entry.receipt;
   const mode = receipt.target.stableDocumentId ? dashboardUpdateMode() : 'off';
   const interrupted = ['publishing', 'preparing'].includes(receipt.status);
+  const legacy = entry.approval.version === 1 && !terminal(entry);
   return {
     ...receipt,
     ...(interrupted ? { status: 'unknown' as const, message: 'A write started. Verify the existing dashboard before taking further action.' } : {}),
+    ...(legacy ? { requiresReconciliation: true, status: 'unverified' as const,
+      message: receipt.status === 'unverified' ? receipt.message
+        : 'This review predates the current theme and access checks. Resolve any draft in Omni and close this review before starting a new one.' } : {}),
     canRestore: mode !== 'off' && entry.approval.reversible && receipt.status === 'verified' && !!entry.snapshot && !expired(entry),
-    canPublish: mode === 'publish' && receipt.status === 'draft' && !entry.publishAttempted && !!entry.draftHash,
+    canPublish: !legacy && mode === 'publish' && receipt.status === 'draft' && !entry.publishAttempted && !!entry.draftHash,
   };
 }
 

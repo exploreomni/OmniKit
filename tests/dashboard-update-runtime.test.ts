@@ -7,8 +7,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { apiMiddleware } from '../server/apiMiddleware';
+import { packageHash } from '../server/services/dashboardPackagePlan';
+import { dashboardThemeFingerprint } from '../server/services/dashboardPackageTransport';
 import { closeJobStoreForTests } from '../server/services/jobStore';
-import { getVaultPath, lockVault, unlockVault, upsertInstance } from '../server/services/nativeVault';
+import { getVaultPath, lockVault, readDashboardUpdates, saveDashboardUpdates, unlockVault, upsertInstance } from '../server/services/nativeVault';
 import { OmniClient, OmniClientError, type OmniWriteDispatchGuard } from '../server/services/omniClient';
 
 const keys = ['OMNIKIT_VAULT_PATH', 'OMNIKIT_JOB_HISTORY_PATH', 'OMNIKIT_JOBS_PATH', 'OMNIKIT_DASHBOARD_UPDATES'];
@@ -28,6 +30,7 @@ const columnView = [
 ].join('\n');
 let shared: { dev: Files; prod: Files; authoredDev: Files; authoredProd: Files; oldVersion?: boolean } | undefined;
 let ownerSource: 'folder' | 'direct' | undefined;
+let grantingFolder: string | undefined;
 const theme = (id: string, color = 'blue') => ({
   customThemeId: id, customTheme: { id, name: 'Dashboard theme', styles: { color } },
 });
@@ -76,6 +79,7 @@ beforeEach(() => {
   targetHasApp = false;
   shared = undefined;
   ownerSource = undefined;
+  grantingFolder = undefined;
   targetTheme = null;
   stable = uuid;
   outdated = false;
@@ -114,7 +118,8 @@ beforeEach(() => {
   });
   mock.method(proto, 'listDocumentAccessInventory', async () => ({
     pagination: { complete: true }, principals: ownerSource
-      ? [{ id: 'owner', type: 'user', role: 'OWNER', isOwner: true, accessSource: ownerSource, accessBoost: false }]
+      ? [{ id: 'owner', type: 'user', role: 'OWNER', isOwner: true, accessSource: ownerSource, accessBoost: false,
+        folderInfo: grantingFolder ? { id: grantingFolder } : undefined }]
       : [{ id: 'group', type: 'userGroup', role: access, accessSource: 'folder' }],
   }));
   mock.method(proto, 'listConnections', async () => ['dev', 'prod'].map(side => ({ id: side + '-connection', dialect: 'snowflake' })));
@@ -197,6 +202,25 @@ test('an inherited owner and unused generated view survive a verified release, w
   const { id } = await request('preview', input);
   assert.equal((await stage(id)).status, 'draft');
   assert.equal((await publish(id)).status, 'verified');
+});
+
+test('a changed or missing inherited grant folder blocks preparation, publication and verification', async () => {
+  ownerSource = 'folder';
+  grantingFolder = 'folder-one';
+  const initial = await request('preview', input);
+  grantingFolder = 'folder-two';
+  await stage(initial.id, 409);
+  assert.deepEqual(calls, []);
+  const { id } = await request('preview', input);
+  assert.equal((await stage(id)).status, 'draft');
+  grantingFolder = undefined;
+  await publish(id, 409);
+  prod = draft!;
+  draft = undefined;
+  assert.equal((await request('verify', { id })).status, 'unverified');
+  grantingFolder = 'folder-two';
+  assert.equal((await request('verify', { id })).status, 'verified');
+  assert.deepEqual(calls, ['PATCH ' + route]);
 });
 
 test('extension evidence is rechecked even when the combined model has not changed', async () => {
@@ -322,6 +346,71 @@ test('the destination custom theme is pinned through review, draft and publicati
   assert.equal((await request('verify', { id })).status, 'unverified');
   targetTheme = theme('destination-theme');
   assert.equal((await request('verify', { id })).status, 'verified');
+});
+
+// Recreate both historical fingerprints independently of the current writer.
+async function olderDraft(withTheme: boolean) {
+  targetTheme = theme('original-theme');
+  ownerSource = 'folder';
+  grantingFolder = 'grant-folder';
+  const { id } = await request('preview', input);
+  await stage(id);
+  const [entry] = readDashboardUpdates();
+  assert.equal(entry.approval.version, 2);
+  entry.approval.version = 1;
+  entry.approval.protectedHash = packageHash({
+    identity: entry.receipt.target,
+    metadata: packageHash([input.targetIdentifier, metadata, 'restricted']),
+    dialect: 'snowflake', model: {}, workbookFiles: {}, queries: [],
+    access: [packageHash(['owner', 'user', true, 'OWNER', 'folder', false])],
+    themeHash: withTheme ? dashboardThemeFingerprint({ dashboard: { dashboardCustomTheme: targetTheme } }) : undefined,
+  });
+  saveDashboardUpdates([entry]);
+  lockVault();
+  unlockVault(password);
+  return id;
+}
+
+const reconcile = (id: string, status = 200) =>
+  request('close', { id, confirmNoDraft: true, confirmLegacyReview: true }, status);
+
+test('a themed older review can close after discard but cannot publish or release a live draft', async () => {
+  const id = await olderDraft(false);
+  const [receipt] = await request('history', {});
+  assert.equal(receipt.requiresReconciliation, true);
+  assert.equal(receipt.canPublish, false);
+  assert.equal(receipt.status, 'unverified');
+  await publish(id, 409);
+  await reconcile(id, 409);
+  draft = undefined;
+  await request('close', { id, confirmNoDraft: true }, 409);
+  metadata = 'changed';
+  assert.equal((await reconcile(id)).status, 'unverified');
+  metadata = 'original';
+  const workbook = prod.workbookModelId;
+  prod.workbookModelId = 'prod-other-version';
+  assert.equal((await reconcile(id)).status, 'unverified');
+  prod.workbookModelId = workbook;
+  assert.equal((await request('verify', { id })).status, 'unverified');
+  assert.equal((await reconcile(id)).status, 'closed');
+  assert.deepEqual(calls, ['PATCH ' + route]);
+  assert.equal((await stage((await request('preview', input)).id)).status, 'draft');
+  assert.equal(readDashboardUpdates()[0].approval.version, 2);
+});
+
+test('older published content can reconcile only with the exact workbook and any previously pinned theme', async () => {
+  const id = await olderDraft(true);
+  const reviewed = draft!;
+  prod = { ...reviewed, workbookModelId: 'prod-another-version' };
+  draft = undefined;
+  assert.equal((await reconcile(id)).status, 'unverified');
+  prod = reviewed;
+  targetTheme = theme('different-theme');
+  assert.equal((await reconcile(id)).status, 'unverified');
+  targetTheme = theme('original-theme');
+  assert.equal((await request('verify', { id })).status, 'unverified');
+  assert.equal((await reconcile(id)).status, 'closed');
+  assert.deepEqual(calls, ['PATCH ' + route]);
 });
 
 test('draft conflict and foreign edits stop publication and never import or delete', async () => {

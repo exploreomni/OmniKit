@@ -465,6 +465,11 @@ test('an existing parsed tab stays bound to the same two fields and topic when r
   const result = buildDashboardUpdateDiff(source, target, options);
   assert.deepEqual(result.diff.blockers, []);
   assert.deepEqual(result.diff.sqlKeys, ['2', '3']);
+  assert.match(result.diff.warnings.join(' '), /Tile 3 removes a production SQL filter.*More rows/);
+  assert.doesNotMatch(JSON.stringify(result.diff), /orders\.active|WHERE|SELECT/);
+  const unfiltered = structuredClone(target);
+  Object.assign(unfiltered.queryPresentations.data['3'].query as Row, { userEditedSQL: sql });
+  assert.doesNotMatch(buildDashboardUpdateDiff(source, unfiltered, options).diff.warnings.join(' '), /removes a production SQL filter/);
   for (const edit of [{ userEditedSQL: 'SELECT * FROM other' }, { join_paths_from_topic_name: 'different' },
     { userEditedSQL: sql + ' LIMIT 30' }, { fields: ['calendar.period[month]', 'orders.amount'] }]) {
     const invalid = structuredClone(source);
@@ -521,6 +526,59 @@ test('native layout adopts the reviewed source text once for identical occupied 
     assert.deepEqual(updated.settings, target.settings);
     assert.deepEqual(updated.queryPresentations, target.queryPresentations);
     assert.deepEqual(plan(source, updated).patches, []);
+  }
+});
+
+function twoPageLayout() {
+  return ['1', '2'].map(id => ({
+    containerType: 'page', instanceKey: 'page-' + id, container: {
+      containerType: 'grid', instanceKey: 'grid-' + id, children: [
+        { type: 'query', instanceKey: 'chart-' + id, id, as: 'chart' },
+        { containerType: 'stack', instanceKey: 'group-' + id, metadata: { attachedQueryKey: id },
+          children: [{ type: 'inline-text', instanceKey: 'text-' + id, content: 'Summary' }] },
+      ] as Row[],
+    },
+  }));
+}
+
+test('native layout blocks cross-page query or attachment swaps even when all placement IDs match', () => {
+  const target = dashboard('target', ['1', '2']);
+  target.containers = twoPageLayout();
+  for (const index of [0, 1]) {
+    const source = dashboard('source', ['1', '2']);
+    const pages = twoPageLayout();
+    const [left, right] = pages.map(page => page.container.children);
+    [left[index], right[index]] = [right[index], left[index]];
+    source.containers = pages;
+    const result = plan(source, target);
+    assert.match(result.diff.blockers.join(' '), /same pages/);
+    assert.deepEqual(result.patches, []);
+  }
+});
+
+test('native layout supports same-page rearrangement and page reordering without changing bindings', () => {
+  const source = dashboard('source', ['1', '2']), target = dashboard('target', ['1', '2']);
+  target.containers = twoPageLayout();
+  const pages = twoPageLayout();
+  pages[0].container.children.reverse();
+  source.containers = pages.reverse();
+  const result = plan(source, target);
+  assert.deepEqual(result.diff.blockers, []);
+  assert.deepEqual(result.patches, [{ containers: source.containers }]);
+});
+
+test('native layout rejects hidden query placements outside the page container or below a leaf', () => {
+  const target = dashboard('target', ['1', '2']);
+  target.containers = twoPageLayout();
+  for (const location of ['page', 'leaf']) {
+    const source = dashboard('source', ['1', '2']);
+    const pages = twoPageLayout();
+    const parent = location === 'page' ? pages[0] : pages[0].container.children[0];
+    Object.assign(parent, { children: [{ type: 'query', instanceKey: 'extra', id: '2', as: 'chart' }] });
+    source.containers = pages;
+    const result = plan(source, target);
+    assert.ok(result.diff.blockers.length);
+    assert.deepEqual(result.patches, []);
   }
 });
 

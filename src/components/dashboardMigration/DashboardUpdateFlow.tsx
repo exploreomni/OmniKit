@@ -403,7 +403,7 @@ function UpdateStatus({ initial, onChange, onBack }: StatusProps) {
   const [exclusive, setExclusive] = useState(false);
   const [discarded, setDiscarded] = useState(false);
   const request = useUpdateRequest();
-  const { id, status, target, draftIdentifier } = receipt;
+  const { id, status, target, draftIdentifier, requiresReconciliation } = receipt;
   const [tone, label] = STATUS[status];
   const publishable = status === 'draft' && receipt.canPublish && Boolean(draftIdentifier) && !request.error;
   const reviewing = status === 'draft' || status === 'unknown' || status === 'unverified';
@@ -424,7 +424,7 @@ function UpdateStatus({ initial, onChange, onBack }: StatusProps) {
     const progress = { verify: 'Checking the original dashboard…', publish: 'Publishing and checking the dashboard…', close: 'Checking the baseline and draft…' };
     void request.run(progress[action], () => {
       if (action === 'publish' && draftIdentifier) return dashboardUpdates.publish(id, draftIdentifier);
-      if (action === 'close') return dashboardUpdates.close(id);
+      if (action === 'close') return dashboardUpdates.close(id, requiresReconciliation);
       return dashboardUpdates.verify(id);
     }, result => showResult(checkReceipt(result, receipt, receipt)),
     action === 'verify' ? undefined : message => setReceipt(uncertainReceipt(receipt, receipt, message)));
@@ -475,17 +475,25 @@ function UpdateStatus({ initial, onChange, onBack }: StatusProps) {
           <div className="flex flex-wrap gap-2">
             {publishable && <button type="button" className="btn-primary" disabled={!exclusive || request.busy || discarded}
               onClick={() => act('publish')}>Publish to existing dashboard</button>}
-            <button type="button" className="btn-secondary" disabled={request.busy} onClick={() => act('verify')}>Verify publication</button>
+            <button type="button" className="btn-secondary" disabled={request.busy} onClick={() => act('verify')}>
+              {requiresReconciliation ? 'Check recorded content' : 'Verify publication'}
+            </button>
           </div>
           {reviewing && (
             <details>
-              <summary className="cursor-pointer font-semibold text-content-primary">Discarded the draft in Omni?</summary>
+              <summary className="cursor-pointer font-semibold text-content-primary">
+                {requiresReconciliation ? 'Reconcile an older review' : 'Discarded the draft in Omni?'}
+              </summary>
               <label className="my-3 flex items-start gap-2">
                 <input type="checkbox" className="mt-1 accent-omni-600" checked={discarded} disabled={request.busy}
                   onChange={event => { setDiscarded(event.target.checked); setExclusive(false); }} />
-                I confirmed that production is unchanged and no draft remains in Omni. Closing this review will only release the reservation.
+                {requiresReconciliation
+                  ? 'I checked the live content, theme and inherited access in Omni and confirmed no main draft remains. Closing releases the reservation without publishing.'
+                  : 'I confirmed that production is unchanged and no draft remains in Omni. Closing this review will only release the reservation.'}
               </label>
-              <button type="button" className="btn-secondary" disabled={!discarded || request.busy} onClick={() => act('close')}>Close review after discarding in Omni</button>
+              <button type="button" className="btn-secondary" disabled={!discarded || request.busy} onClick={() => act('close')}>
+                {requiresReconciliation ? 'Close older review' : 'Close review after discarding in Omni'}
+              </button>
             </details>
           )}
         </div>

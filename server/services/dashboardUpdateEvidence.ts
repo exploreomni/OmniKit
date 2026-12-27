@@ -214,14 +214,27 @@ export async function readPublished(instance: SavedInstance, slug: string, produ
   const workbookFiles = pkg.localModels.find(local => local.scope === 'workbook')!.files;
   const queries = queryBindings(queryReferences(state), pkg.localModels);
   const themeHash = production ? dashboardThemeFingerprint(pkg.exportPayload) : undefined;
-  const protectedHash = packageHash({
-    identity, themeHash, metadata: doc.updateEvidence.metadataHash, folderId: doc.folderId, labels: doc.labels?.slice().sort(),
+  const protectedFields = {
+    identity, metadata: doc.updateEvidence.metadataHash, folderId: doc.folderId, labels: doc.labels?.slice().sort(),
     dialect, model: files, workbookFiles, queries: queryStructure(queries), abilities: state.abilities,
-    access: access?.principals.map(({ id, type, isOwner, role, accessSource, accessBoost }) =>
-      packageHash([id, type, isOwner, role, accessSource, accessBoost])).sort(),
-  });
+  };
+  const accessHashes = (includeFolders: boolean) => access?.principals.map(principal => {
+    const { id, type, isOwner, role, accessSource, accessBoost, folderInfo } = principal;
+    const fields = [id, type, isOwner, role, accessSource, accessBoost];
+    if (includeFolders && accessSource === 'folder') fields.push(folderInfo?.id ?? '');
+    return packageHash(fields);
+  }).sort();
+  const protectedHash = packageHash({ ...protectedFields, themeHash, access: accessHashes(true) });
+  // Version 1 shipped without a theme hash. Early preview builds also saved
+  // version 1 with a theme. Neither format can authorize a new write.
+  function matchesProtection(approval: DashboardUpdateApproval) {
+    if (approval.version === 2) return approval.protectedHash === protectedHash;
+    const legacy = { ...protectedFields, access: accessHashes(false) };
+    return approval.version === 1 && (approval.protectedHash === packageHash(legacy)
+      || approval.protectedHash === packageHash({ ...legacy, themeHash }));
+  }
   return { identity, state, client, dialect, pkg, model, files, workbookFiles, queries, themeHash,
-    protectedHash, hash: dashboardUpdateFingerprint(state, queries) };
+    protectedHash, matchesProtection, hash: dashboardUpdateFingerprint(state, queries) };
 }
 
 type Published = Awaited<ReturnType<typeof readPublished>>;
@@ -271,7 +284,7 @@ export async function reviewUpdate(input: DashboardUpdateInput, restore?: Dashbo
     throw new DashboardUpdateError('Select a distinct source on the reviewed connection.');
   }
   let sharedSchemaHash = restore?.approval.sharedSchemaHash;
-  if (restore && (restore.approval.expectedHash !== target.hash || restore.approval.protectedHash !== target.protectedHash
+  if (restore && (restore.approval.expectedHash !== target.hash || !target.matchesProtection(restore.approval)
     || (sharedSchemaHash && (await readUpdateSchema(target))?.hash !== sharedSchemaHash)
     || restore.draftModelId !== target.state.workbookModelId)) {
     throw new DashboardUpdateError('Production changed after this release. Review intervening edits in Omni before restoring.');
@@ -282,6 +295,9 @@ export async function reviewUpdate(input: DashboardUpdateInput, restore?: Dashbo
     sourceQueries: source?.queries ?? restore?.approval.targetQueries, targetQueries: target.queries,
     sourceConnectionId: source?.identity.connectionId ?? target.identity.connectionId, targetConnectionId: target.identity.connectionId });
   const { added, changed, retained, removed } = result.diff;
+  if (restore?.approval.version === 1) {
+    result.diff.warnings.push('The older review did not record all theme and inherited access details. Verify them in Omni. This restore preserves the current production settings for both.');
+  }
   result.diff.tiles = tileChanges(target.state, result.expected, [...added, ...changed, ...retained, ...removed]);
   if (source) {
     const comparison = await compareModels(source, target, signal);
@@ -308,7 +324,7 @@ export async function reviewUpdate(input: DashboardUpdateInput, restore?: Dashbo
     target: target.identity, diff: result.diff, unchanged: !result.diff.blockers.length && target.hash === expectedHash, restoring: !!restore,
   };
   const approval: DashboardUpdateApproval = {
-    version: 1, input, reversible, restoreFrom: restore?.receipt.id, credentials: boundary,
+    version: 2, input, reversible, restoreFrom: restore?.receipt.id, credentials: boundary,
     ...(sharedSchemaHash ? { sharedSchemaHash } : {}),
     sourceHash: source ? packageHash([source.identity, source.hash, source.protectedHash, source.state.workbookModelId, source.queries]) : restore!.approval.targetHash,
     targetWorkbookId: target.pkg.workbookModelId!, targetQueries: target.queries, workbookFilesHash: packageHash(target.workbookFiles),
